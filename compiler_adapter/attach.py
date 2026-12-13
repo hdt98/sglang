@@ -114,7 +114,10 @@ def run_attach(request: dict, control_dir: Path, rank: int,
             out, err = process.communicate(
                 timeout=request["duration_ms"] / 1000 + grace_seconds)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:  # its group left at the bound
+                pass
             out, err = process.communicate()
             record["ended"] = True
         record.update(returncode=process.returncode, stdout=_tail(out), stderr=_tail(err))
