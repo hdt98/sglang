@@ -307,11 +307,11 @@ def test_a_request_the_rank_could_not_run_is_still_a_full_record(tmp_path, monke
     assert record["stdout"] == "" and record["returncode"] is None
 
 
-def test_a_helper_holding_the_pipes_past_the_kill_never_stalls_the_rank(tmp_path):
+def test_a_helper_outliving_the_kill_never_stalls_the_rank(tmp_path):
     """The tool starts a helper in a session of its own, outside the group
     the rank ends, which keeps the tool's stdout and stderr open: the rank
-    closes them after its bounded wait, writes its record, and runs the
-    next request."""
+    writes its record within its bounds, with what the tool printed, and
+    runs the next request."""
     control, out = tmp_path / "control", tmp_path / "out"
     helper = tmp_path / "helper.pid"
     escape = (
@@ -375,3 +375,38 @@ def test_the_route_answers_400_for_a_body_that_is_not_an_object(
     attach.mount_attach_route(app, tmp_path / "control", 1)
     answer = TestClient(app).post(constants.ATTACH_ROUTE, json=payload)
     assert answer.status_code == 400 and "JSON object" in answer.json()["error"]
+
+
+def test_the_tool_writes_to_files_in_its_dir_never_to_pipes_to_the_rank(tmp_path):
+    """A profiler attached to the rank stops it while it works: a pipe the
+    stopped rank could not drain would block the tool, and the rank with it."""
+    control, out = tmp_path / "control", tmp_path / "out"
+    probe = (
+        "import os, stat, sys; print(stat.S_ISFIFO(os.fstat(1).st_mode), "
+        "stat.S_ISFIFO(os.fstat(2).st_mode)); print('err', file=sys.stderr)"
+    )
+    attach.start_attach_poller(control, 0, poll_seconds=0.02)
+    answer, status = serve(
+        control,
+        1,
+        body(argv=[sys.executable, "-c", probe, "{pid}"], output_dir=str(out)),
+    )
+    record = answer["ranks"][0]
+    assert status == 200 and record["stdout"] == "False False\n"
+    assert record["stderr"] == "err\n"
+    assert (out / "rank-0" / "attach.stdout").read_text() == "False False\n"
+    assert (out / "rank-0" / "attach.stderr").read_text() == "err\n"
+
+
+def test_a_long_output_is_kept_whole_and_its_tail_recorded(tmp_path):
+    control, out = tmp_path / "control", tmp_path / "out"
+    noisy = "import sys; sys.stdout.write(''.join(f'{i:07d}' for i in range(150000)))"
+    attach.start_attach_poller(control, 0, poll_seconds=0.02)
+    answer, status = serve(
+        control,
+        1,
+        body(argv=[sys.executable, "-c", noisy, "{pid}"], output_dir=str(out)),
+    )
+    written = (out / "rank-0" / "attach.stdout").read_text()
+    assert status == 200 and len(written) == 7 * 150000
+    assert answer["ranks"][0]["stdout"] == written[-attach.TAIL_CHARS :]

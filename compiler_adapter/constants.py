@@ -64,9 +64,8 @@ ATTACH_SCHEMA = "compiler.sglang_attach_profiler.v1"
 # ends it.
 ATTACH_MAX_MS = 60_000
 ATTACH_GRACE_SECONDS = 120.0
-# How long a rank waits for an ended tool's pipes to close: a helper the
-# tool started in a session of its own outlives the group kill and can
-# hold them open, so past this the rank closes them and writes its record.
+# How long a rank waits for a tool it ended to exit before it writes its
+# record anyway: no wait of the rank's is unbounded.
 ATTACH_KILL_WAIT_SECONDS = 10.0
 # How often each rank's poller reads the request file: a file read, never
 # a control RPC, so a decoding rank is never stopped to receive it.

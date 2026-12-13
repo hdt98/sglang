@@ -101,8 +101,14 @@ def parse_attach_request(body) -> dict:
     return {"argvs": argvs, "duration_ms": duration, "output_dir": output_dir}
 
 
-def _tail(data: bytes | None) -> str:
-    return (data or b"").decode(errors="replace")[-TAIL_CHARS:]
+def _tail(path: Path) -> str:
+    """The last TAIL_CHARS of a file the tool wrote, or "" for none."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(max(0, os.fstat(handle.fileno()).st_size - 4 * TAIL_CHARS))
+            return handle.read().decode(errors="replace")[-TAIL_CHARS:]
+    except FileNotFoundError:
+        return ""
 
 
 def _record(attempt, rank: int, **values) -> dict:
@@ -135,9 +141,12 @@ def run_attach(
 ) -> dict:
     """Start this rank's argv of the request (``rank`` mod their count)
     and wait for it, ending it (its whole process group) once the duration
-    and the grace have passed; write and return the rank's record. The
-    wait for an ended tool's pipes is bounded too: a helper outside its
-    group can hold them, and the rank then closes them and goes on."""
+    and the grace have passed; write and return the rank's record.
+
+    The tool's stdout and stderr go to ``attach.stdout`` and
+    ``attach.stderr`` in its output dir, never to pipes back to the rank:
+    a profiler attaching to this process stops it while it works, and a
+    pipe the stopped rank could not drain would block them both."""
     output_dir = f"{request['output_dir']}/rank-{rank}"
     fill = {
         "{pid}": str(os.getpid()),
@@ -153,19 +162,20 @@ def run_attach(
         request["attempt"], rank, argv_index=index, argv=argv, output_dir=output_dir
     )
     started = time.monotonic()
+    out = Path(output_dir) / "attach.stdout"
+    err = Path(output_dir) / "attach.stderr"
     try:
         Path(output_dir).mkdir(parents=True, exist_ok=True)
-        process = subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-        try:
-            out, err = process.communicate(
-                timeout=request["duration_ms"] / 1000 + grace_seconds
+        with open(out, "wb") as stdout, open(err, "wb") as stderr:
+            process = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout,
+                stderr=stderr,
+                start_new_session=True,
             )
+        try:
+            process.wait(timeout=request["duration_ms"] / 1000 + grace_seconds)
         except subprocess.TimeoutExpired:
             record["ended"] = True
             try:
@@ -173,20 +183,13 @@ def run_attach(
             except ProcessLookupError:  # its group left at the bound
                 pass
             try:
-                out, err = process.communicate(timeout=kill_wait_seconds)
-            except subprocess.TimeoutExpired as held:  # a helper holds the pipes
-                out, err = held.output, held.stderr
-                for stream in (process.stdout, process.stderr):
-                    stream.close()
-                try:
-                    process.wait(timeout=kill_wait_seconds)
-                except subprocess.TimeoutExpired:
-                    pass
-        record.update(
-            returncode=process.returncode, stdout=_tail(out), stderr=_tail(err)
-        )
+                process.wait(timeout=kill_wait_seconds)
+            except subprocess.TimeoutExpired:
+                pass
+        record["returncode"] = process.returncode
     except OSError as error:
         record["error"] = f"{type(error).__name__}: {error}"
+    record.update(stdout=_tail(out), stderr=_tail(err))
     record["seconds"] = time.monotonic() - started
     _write_record(
         attach_dir(control_dir) / request["attempt"] / f"rank-{rank}.json", record
