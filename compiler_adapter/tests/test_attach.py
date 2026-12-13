@@ -75,6 +75,7 @@ def body(argv=WRITE, **changes):
         (body(duration_ms=50.0), "duration_ms"),
         (body(output_dir="evidence/x"), "absolute"),
         (body(output_dir="/evidence/../etc"), "absolute"),
+        (body(attaches="yes"), "attaches must be true or false"),
     ],
 )
 def test_a_request_that_is_not_a_bounded_attach_to_the_rank_is_refused(bad, said):
@@ -88,7 +89,9 @@ def test_the_longest_attach_and_every_placeholder_are_accepted():
         "argvs": [WRITE],
         "duration_ms": constants.ATTACH_MAX_MS,
         "output_dir": "/evidence/profile/kr-j",
+        "attaches": True,
     }
+    assert attach.parse_attach_request(body(attaches=False))["attaches"] is False
 
 
 def serve(control, ranks, request, **kwargs):
@@ -117,6 +120,27 @@ def test_each_rank_runs_the_request_once_on_its_own_pid_and_dir(tmp_path):
         == by_rank[int(path.stem[5:])]["seconds"]
         for path in written
     )
+
+
+def test_a_second_attach_to_the_same_process_is_refused_and_it_keeps_serving(
+    tmp_path,
+):
+    """sonle5/nexus-compiler#643 G36 trial v6: a second attach to the same
+    processes hung both ranks. The rank refuses it, runs nothing for it,
+    and its poller keeps serving: a request that only reads still runs."""
+    control, out = tmp_path / "control", tmp_path / "out"
+    attach.start_attach_poller(control, 0, poll_seconds=0.02)
+    first, status = serve(control, 1, body(output_dir=str(out / "first")))
+    assert status == 200 and first["success"]
+    second, status = serve(control, 1, body(output_dir=str(out / "second")))
+    assert status == 200 and not second["success"]
+    (record,) = second["ranks"]
+    assert set(record) == SCHEMA_FIELDS
+    assert record["error"] == constants.ATTACH_AGAIN_REFUSED
+    assert record["returncode"] is None and not (out / "second").exists()
+    read, status = serve(control, 1, body(output_dir=str(out / "read"), attaches=False))
+    assert status == 200 and read["success"]
+    assert (out / "read" / "rank-0" / "attached").exists()
 
 
 def test_a_request_from_before_the_poller_started_never_runs(tmp_path):
@@ -336,8 +360,9 @@ def test_a_helper_outliving_the_kill_never_stalls_the_rank(tmp_path):
         assert status == 200 and answer["ranks"][0]["ended"]
         assert answer["ranks"][0]["stdout"] == "started\n"
         assert time.monotonic() - started < 5
-        answer, status = serve(control, 1, body(output_dir=str(out)))
-        assert status == 200 and answer["success"]  # the rank's poller still runs
+        # the rank's poller still runs (a read: a second attach is refused)
+        answer, status = serve(control, 1, body(output_dir=str(out), attaches=False))
+        assert status == 200 and answer["success"]
     finally:
         if helper.exists():
             os.kill(int(helper.read_text()), signal.SIGKILL)

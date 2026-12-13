@@ -9,7 +9,7 @@ It holds two things:
 
 - **The adapter** (the Python package): hot reload of the forward, graph
   recapture, restore, step records, each rank's CPU socket and a bounded
-  profiler attach to each rank's own process, loaded by
+  profiler attach to each rank's own process (once per process), loaded by
   SGLang through the `sglang.srt.plugins` entry points. nexus-compiler
   reaches it only through the contract in its
   `nexus_compiler/engines/ADAPTER.md`; it has no say in how a session runs.

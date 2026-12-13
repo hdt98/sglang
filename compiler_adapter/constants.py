@@ -70,6 +70,13 @@ ATTACH_KILL_WAIT_SECONDS = 10.0
 # How often each rank's poller reads the request file: a file read, never
 # a control RPC, so a decoding rank is never stopped to receive it.
 ATTACH_POLL_SECONDS = 1.0
+# A rank's record for a second attaching request to its process: one hung
+# both ranks of an engine in sonle5/nexus-compiler#643 G36 trial v6, so a
+# process is attached once and the rank runs nothing for the second.
+ATTACH_AGAIN_REFUSED = (
+    "refused: this process was attached once already, and a second attach "
+    "hung the engine (sonle5/nexus-compiler#643 G36 trial v6)"
+)
 
 
 HTTP_APP_PATH_ENV = "SGLANG_HTTP_SERVER_APP_PATH"

@@ -10,6 +10,11 @@ id, without blocking its scheduler. The rank ends the tool once the request's du
 answers with every rank's record. The tool, its options and its files are
 the request's: the adapter names no profiler.
 
+A process is attached once: its poller refuses a second request that
+attaches (``ATTACH_AGAIN_REFUSED``, runs nothing, keeps serving), since a
+second attach hung an engine in G36 trial v6. A request that only reads,
+such as a device query, says ``"attaches": false`` and runs every time.
+
 No control RPC carries the request. Every control RPC ends in a barrier
 across the DP leaders, so one sent while the ranks decode would meet them
 mid-forward: the r22 deadlock the hot-reload route pauses for. Every node's
@@ -33,6 +38,7 @@ from typing import Any
 
 from . import compat
 from .constants import (
+    ATTACH_AGAIN_REFUSED,
     ATTACH_GRACE_SECONDS,
     ATTACH_KILL_WAIT_SECONDS,
     ATTACH_MAX_MS,
@@ -75,9 +81,10 @@ def _argv(argv) -> list[str]:
 
 
 def parse_attach_request(body) -> dict:
-    """The request's argvs (rank k runs argv k mod their count), duration
-    and output dir, or ValueError naming what is not an attach to the
-    rank's own process for a bounded time."""
+    """The request's argvs (rank k runs argv k mod their count), duration,
+    output dir and whether it attaches to the rank's process (``attaches``,
+    true unless it says false), or ValueError naming what is not an attach
+    to the rank's own process for a bounded time."""
     if not isinstance(body, dict):
         raise ValueError("the body must be a JSON object")
     argvs = body.get("argvs")
@@ -98,7 +105,15 @@ def parse_attach_request(body) -> dict:
         or ".." in Path(output_dir).parts
     ):
         raise ValueError("output_dir must be an absolute path without ..")
-    return {"argvs": argvs, "duration_ms": duration, "output_dir": output_dir}
+    attaches = body.get("attaches", True)
+    if not isinstance(attaches, bool):
+        raise ValueError("attaches must be true or false")
+    return {
+        "argvs": argvs,
+        "duration_ms": duration,
+        "output_dir": output_dir,
+        "attaches": attaches,
+    }
 
 
 def _tail(path: Path) -> str:
@@ -208,12 +223,13 @@ def start_attach_poller(
 ) -> threading.Thread:
     """This rank's poller: each request written after it started and not
     yet expired runs once. A request an earlier boot left in the control
-    dir predates the poller and never runs."""
+    dir predates the poller and never runs. A second request that attaches
+    to this process is refused, run never, its record the refusal."""
     started = clock()
     path = attach_dir(control_dir) / "request.json"
 
     def poll() -> None:
-        handled = set()
+        handled, attached = set(), False
         while True:
             try:
                 request = json.loads(path.read_text())
@@ -226,6 +242,17 @@ def start_attach_poller(
                 and clock() < request.get("expires_at", 0)
             ):
                 handled.add(request["attempt"])
+                attaches = request.get("attaches", True) is not False
+                if attaches and attached:
+                    _write_record(
+                        attach_dir(control_dir)
+                        / str(request["attempt"])
+                        / f"rank-{rank}.json",
+                        _record(request["attempt"], rank, error=ATTACH_AGAIN_REFUSED),
+                    )
+                    time.sleep(poll_seconds)
+                    continue
+                attached = attached or attaches
                 try:
                     run_attach(
                         request, control_dir, rank, grace_seconds, kill_wait_seconds
