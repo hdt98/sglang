@@ -19,7 +19,9 @@ It holds two things:
   built). It starts from the published image and replaces only `python/`,
   `rust/`, `test/`, the Rust extensions and any dependency the recipe pins
   explicitly (none now); aiter, torch, triton, other dependencies and the
-  AOT kernels come from that base unchanged.
+  AOT kernels come from that base unchanged. It also gives the base's
+  runtime ROCm tree the two library names rocprofiler-register opens for an
+  attached profiler, so the attach loads no second ROCm tree.
 
 ## Changing the recipe
 

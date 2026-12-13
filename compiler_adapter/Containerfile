@@ -60,3 +60,17 @@ COPY compiler_adapter /tmp/compiler_adapter
 RUN python3 -m pip install --no-deps --no-cache-dir /tmp/compiler_adapter \
  && rm -rf /tmp/compiler_adapter \
  && python3 -c "from importlib.metadata import entry_points; names = {e.name: e.value for e in entry_points(group='sglang.srt.plugins')}; assert names.get('compiler_engine_control') == 'compiler_adapter.plugin:install', names; assert names.get('compiler_sglang_steps') == 'compiler_adapter.step_plugin:install', names"
+# A profiler attached to a rank (attach.py, sonle5/nexus-compiler#643 G36) must run in one ROCm
+# tree. torch loads its runtime from _rocm_sdk_core; the image's ROCM_PATH and LD_LIBRARY_PATH name
+# _rocm_sdk_devel, a byte-identical copy. With ROCP_TOOL_ATTACH=1, core's rocprofiler-register opens
+# librocprofiler-sdk-attach.so and librocprofiler-sdk.so by those names, and core holds only their
+# .so.1 files, so its search fell through to devel's: a second SDK, which the register refused when a
+# profiler attached ("ROCPROFILER_REGISTER_LIBRARY is already set to ... not overriding", G36 trial
+# v4). Core gets both names, each its own .so.1.
+RUN core="$(python3 -c 'import _rocm_sdk_core, os; print(os.path.dirname(_rocm_sdk_core.__file__))')" \
+ && cd "$core/lib" \
+ && for name in librocprofiler-sdk librocprofiler-sdk-attach; do \
+      test -f "$name.so.1" || exit 1; \
+      test -e "$name.so" || ln -s "$name.so.1" "$name.so"; \
+      test "$(readlink -f "$name.so")" = "$(readlink -f "$name.so.1")" || exit 1; \
+    done

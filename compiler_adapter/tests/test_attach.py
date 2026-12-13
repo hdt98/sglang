@@ -10,10 +10,12 @@ import asyncio
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
 import types
+from pathlib import Path
 
 import pytest
 
@@ -410,3 +412,67 @@ def test_a_long_output_is_kept_whole_and_its_tail_recorded(tmp_path):
     written = (out / "rank-0" / "attach.stdout").read_text()
     assert status == 200 and len(written) == 7 * 150000
     assert answer["ranks"][0]["stdout"] == written[-attach.TAIL_CHARS :]
+
+
+def _one_tree_step() -> str:
+    """The recipe's RUN that gives core's lib the names the register opens."""
+    text = (Path(__file__).parent.parent / "Containerfile").read_text()
+    start = text.index("RUN core=")
+    end = text.index("    done\n", start) + len("    done\n")
+    return text[start + len("RUN ") : end].replace("\\\n", " ")  # as Docker joins
+
+
+def _run_step(site, files=()):
+    """The step run for real against a fake _rocm_sdk_core under ``site``,
+    first given ``files``."""
+    lib = site / "_rocm_sdk_core" / "lib"
+    lib.mkdir(parents=True, exist_ok=True)
+    (lib.parent / "__init__.py").write_text("")
+    for name in files:
+        (lib / name).write_text(name)
+    done = subprocess.run(
+        ["sh", "-c", _one_tree_step()],
+        env={**os.environ, "PYTHONPATH": str(site)},
+        capture_output=True,
+        text=True,
+    )
+    return done.returncode, lib
+
+
+BOTH = ["librocprofiler-sdk.so.1", "librocprofiler-sdk-attach.so.1"]
+
+
+def test_the_image_gives_core_the_names_the_register_opens(tmp_path):
+    """#643 G36 trial v4: core's rocprofiler-register opens these two by
+    bare name; with core's .so.1 alone its search fell to devel's copy."""
+    code, lib = _run_step(tmp_path, BOTH)
+    assert code == 0
+    for name in ("librocprofiler-sdk", "librocprofiler-sdk-attach"):
+        link = lib / f"{name}.so"
+        assert link.is_symlink() and os.readlink(link) == f"{name}.so.1"
+    assert _run_step(tmp_path)[0] == 0  # again on the same tree: a no-op
+    assert os.readlink(lib / "librocprofiler-sdk.so") == "librocprofiler-sdk.so.1"
+
+
+def test_the_step_fails_the_build_when_core_lacks_a_library(tmp_path):
+    code, lib = _run_step(tmp_path, ["librocprofiler-sdk.so.1"])
+    # no link left behind, a dangling one included
+    assert code != 0 and not (lib / "librocprofiler-sdk-attach.so").is_symlink()
+
+
+def test_a_name_core_has_for_another_file_fails_the_build_unreplaced(tmp_path):
+    code, lib = _run_step(tmp_path, [*BOTH, "librocprofiler-sdk.so"])
+    assert code != 0
+    assert (lib / "librocprofiler-sdk.so").read_text() == "librocprofiler-sdk.so"
+
+
+def test_a_step_with_no_core_package_fails_before_touching_any_lib(tmp_path):
+    """If _rocm_sdk_core cannot be imported the step stops at once, never
+    linking into another directory."""
+    done = subprocess.run(
+        ["sh", "-c", f"cd {tmp_path} && " + _one_tree_step()],
+        env={**os.environ, "PYTHONPATH": str(tmp_path / "none")},
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode != 0 and list(tmp_path.iterdir()) == []
