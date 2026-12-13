@@ -23,16 +23,19 @@ WRITE = [sys.executable, "-c",
          "{output_dir}/attached", "{pid} {duration_ms}"]
 
 
-def body(**changes):
-    return {"argv": WRITE, "duration_ms": 50, "output_dir": "/evidence/profile/kr-j", **changes}
+def body(argv=WRITE, **changes):
+    return {"argvs": [argv], "duration_ms": 50, "output_dir": "/evidence/profile/kr-j", **changes}
 
 
 @pytest.mark.parametrize("bad, said", [
     ([], "JSON object"),
+    (body(argvs=WRITE), "non-empty list"),
+    (body(argvs=[]), "argvs must be"),
     (body(argv="rocprofv3 --attach {pid}"), "non-empty list"),
     (body(argv=[]), "non-empty list"),
     (body(argv=["rocprofv3", ""]), "non-empty list"),
     (body(argv=["rocprofv3", "--attach", "1234"]), "own process as {pid}"),
+    (body(argvs=[WRITE, ["rocprofv3", "--attach", "1234"]]), "own process as {pid}"),
     (body(argv=["rocprofv3", "--attach", "{pid}", "-d", "{host}"]), "{host}"),
     (body(duration_ms=0), "duration_ms"),
     (body(duration_ms=constants.ATTACH_MAX_MS + 1), "duration_ms"),
@@ -48,7 +51,7 @@ def test_a_request_that_is_not_a_bounded_attach_to_the_rank_is_refused(bad, said
 
 def test_the_longest_attach_and_every_placeholder_are_accepted():
     parsed = attach.parse_attach_request(body(duration_ms=constants.ATTACH_MAX_MS))
-    assert parsed == {"argv": WRITE, "duration_ms": constants.ATTACH_MAX_MS,
+    assert parsed == {"argvs": [WRITE], "duration_ms": constants.ATTACH_MAX_MS,
                       "output_dir": "/evidence/profile/kr-j"}
 
 
@@ -181,3 +184,17 @@ def test_the_route_is_admin_only_and_answers_the_attach(tmp_path, monkeypatch):
                                   json=body(output_dir=str(tmp_path / "out")))
     assert answer.status_code == 200 and answer.json()["success"]
     assert answer.json()["ranks"][0]["pid"] == os.getpid()
+
+
+def test_rank_k_runs_argv_k_mod_their_count(tmp_path):
+    control, out = tmp_path / "control", tmp_path / "out"
+    other = [*WRITE[:-1], "other {pid}"]
+    for rank in (0, 1, 2):
+        attach.start_attach_poller(control, rank, poll_seconds=0.02)
+    answer, status = serve(control, 3, {**body(output_dir=str(out)), "argvs": [WRITE, other]})
+    assert status == 200 and answer["success"]
+    assert {record["rank"]: record["argv_index"] for record in answer["ranks"]} == {
+        0: 0, 1: 1, 2: 0}
+    pid = os.getpid()
+    assert [(out / f"rank-{rank}" / "attached").read_text() for rank in (0, 1, 2)] == [
+        f"{pid} 50", f"other {pid}", f"{pid} 50"]

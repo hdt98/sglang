@@ -1,11 +1,11 @@
 """An external profiler attached to this engine's own rank processes (sonle5/nexus-compiler#643 G36).
 
 nexus-compiler asks for a profile after a timed window, while the engine
-keeps decoding: ``POST ATTACH_ROUTE`` with an argv that names the rank's
+keeps decoding: ``POST ATTACH_ROUTE`` with argvs that each name the rank's
 process as ``{pid}``. The route writes one request under the control dir.
 Every rank's poller thread reads it within ``ATTACH_POLL_SECONDS`` and
-starts the argv once, with ``{pid}`` its own process id, without blocking
-its scheduler. The rank ends the tool once the request's duration and
+starts argv ``rank mod len(argvs)`` once, with ``{pid}`` its own process
+id, without blocking its scheduler. The rank ends the tool once the request's duration and
 ``ATTACH_GRACE_SECONDS`` have passed, and writes what happened. The route
 answers with every rank's record. The tool, its options and its files are
 the request's: the adapter names no profiler.
@@ -52,22 +52,30 @@ def attach_dir(control_dir: Path) -> Path:
     return Path(control_dir) / "control" / "attach"
 
 
-def parse_attach_request(body) -> dict:
-    """The request's argv, duration and output dir, or ValueError naming
-    what is not an attach to the rank's own process for a bounded time."""
-    if not isinstance(body, dict):
-        raise ValueError("the body must be a JSON object")
-    argv = body.get("argv")
+def _argv(argv) -> list[str]:
     if (not isinstance(argv, list) or not argv
             or not all(isinstance(arg, str) and arg for arg in argv)):
-        raise ValueError("argv must be a non-empty list of non-empty strings")
+        raise ValueError("each argv must be a non-empty list of non-empty strings")
     if not any("{pid}" in arg for arg in argv):
-        raise ValueError("argv must name the rank's own process as {pid}")
+        raise ValueError("each argv must name the rank's own process as {pid}")
     unknown = sorted({name for arg in argv for name in _PLACEHOLDER.findall(arg)}
                      - set(PLACEHOLDERS))
     if unknown:
-        raise ValueError(f"argv names {', '.join(unknown)}; only "
+        raise ValueError(f"an argv names {', '.join(unknown)}; only "
                          f"{', '.join(PLACEHOLDERS)} are filled in")
+    return argv
+
+
+def parse_attach_request(body) -> dict:
+    """The request's argvs (rank k runs argv k mod their count), duration
+    and output dir, or ValueError naming what is not an attach to the
+    rank's own process for a bounded time."""
+    if not isinstance(body, dict):
+        raise ValueError("the body must be a JSON object")
+    argvs = body.get("argvs")
+    if not isinstance(argvs, list) or not argvs:
+        raise ValueError("argvs must be a non-empty list of argvs")
+    argvs = [_argv(argv) for argv in argvs]
     duration = body.get("duration_ms")
     if (isinstance(duration, bool) or not isinstance(duration, int)
             or not 0 < duration <= ATTACH_MAX_MS):
@@ -76,7 +84,7 @@ def parse_attach_request(body) -> dict:
     if (not isinstance(output_dir, str) or not output_dir.startswith("/")
             or ".." in Path(output_dir).parts):
         raise ValueError("output_dir must be an absolute path without ..")
-    return {"argv": argv, "duration_ms": duration, "output_dir": output_dir}
+    return {"argvs": argvs, "duration_ms": duration, "output_dir": output_dir}
 
 
 def _tail(data: bytes | None) -> str:
@@ -85,17 +93,18 @@ def _tail(data: bytes | None) -> str:
 
 def run_attach(request: dict, control_dir: Path, rank: int,
                grace_seconds: float = ATTACH_GRACE_SECONDS) -> dict:
-    """Start the request's argv for this rank and wait for it, ending it
-    (its whole process group) once the duration and the grace have passed;
-    write and return the rank's record."""
+    """Start this rank's argv of the request (``rank`` mod their count)
+    and wait for it, ending it (its whole process group) once the duration
+    and the grace have passed; write and return the rank's record."""
     output_dir = f"{request['output_dir']}/rank-{rank}"
     fill = {"{pid}": str(os.getpid()), "{output_dir}": output_dir,
             "{duration_ms}": str(request["duration_ms"])}
+    index = rank % len(request["argvs"])
     argv = [_PLACEHOLDER.sub(lambda match: fill.get(match.group(0), match.group(0)), arg)
-            for arg in request["argv"]]
+            for arg in request["argvs"][index]]
     record = {"schema_version": ATTACH_SCHEMA, "attempt": request["attempt"], "rank": rank,
-              "pid": os.getpid(), "argv": argv, "output_dir": output_dir,
-              "returncode": None, "ended": False}
+              "pid": os.getpid(), "argv_index": index, "argv": argv,
+              "output_dir": output_dir, "returncode": None, "ended": False}
     started = time.monotonic()
     try:
         Path(output_dir).mkdir(parents=True, exist_ok=True)
