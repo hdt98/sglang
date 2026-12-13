@@ -21,7 +21,8 @@ It holds two things:
   explicitly (none now); aiter, torch, triton, other dependencies and the
   AOT kernels come from that base unchanged. It also gives the base's
   runtime ROCm tree the two library names rocprofiler-register opens for an
-  attached profiler, so the attach loads no second ROCm tree.
+  attached profiler, the attach tool with its library's name, and a fixed
+  path, `/opt/rocm-sdk-core`, so the attach loads no second ROCm tree.
 
 ## Changing the recipe
 

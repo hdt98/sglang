@@ -66,12 +66,23 @@ RUN python3 -m pip install --no-deps --no-cache-dir /tmp/compiler_adapter \
 # librocprofiler-sdk-attach.so and librocprofiler-sdk.so by those names, and core holds only their
 # .so.1 files, so its search fell through to devel's: a second SDK, which the register refused when a
 # profiler attached ("ROCPROFILER_REGISTER_LIBRARY is already set to ... not overriding", G36 trial
-# v4). Core gets both names, each its own .so.1, which must be core's own file.
+# v4). Core gets both names, each its own .so.1, which must be core's own file. The attaching tool
+# must run from core too: rocprofv3 roots every path at its own tree, and the attaching process's SDK
+# hands the target its own path, so devel's handed devel's SDK and core's refused it the same way
+# (trial v5). Core gets the rocattach library's name, a copy of devel's rocprof-attach (core ships
+# none; a copy, since the script roots itself at its own real path), and /opt/rocm-sdk-core, the fixed
+# path the compiler's attach runs rocprofv3 from.
 RUN core="$(python3 -c 'import _rocm_sdk_core, os; print(os.path.dirname(_rocm_sdk_core.__file__))')" \
+ && devel="$(python3 -c 'import _rocm_sdk_devel, os; print(os.path.dirname(_rocm_sdk_devel.__file__))')" \
  && cd "$core/lib" \
- && for name in librocprofiler-sdk librocprofiler-sdk-attach; do \
+ && for name in librocprofiler-sdk librocprofiler-sdk-attach librocprofiler-sdk-rocattach; do \
       test -f "$name.so.1" || exit 1; \
       case "$(readlink -f "$name.so.1")" in "$(pwd -P)"/*) ;; *) exit 1 ;; esac; \
       test -e "$name.so" || ln -s "$name.so.1" "$name.so"; \
       test "$(readlink -f "$name.so")" = "$(readlink -f "$name.so.1")" || exit 1; \
-    done
+    done \
+ && { test -e "$core/bin/rocprof-attach" || cp "$devel/bin/rocprof-attach" "$core/bin/rocprof-attach"; } \
+ && test ! -L "$core/bin/rocprof-attach" \
+ && cmp -s "$devel/bin/rocprof-attach" "$core/bin/rocprof-attach" \
+ && { test -e /opt/rocm-sdk-core || ln -s "$core" /opt/rocm-sdk-core; } \
+ && test "$(readlink -f /opt/rocm-sdk-core)" = "$(readlink -f "$core")"

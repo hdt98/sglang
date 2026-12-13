@@ -414,24 +414,46 @@ def test_a_long_output_is_kept_whole_and_its_tail_recorded(tmp_path):
     assert answer["ranks"][0]["stdout"] == written[-attach.TAIL_CHARS :]
 
 
-def _one_tree_step() -> str:
-    """The recipe's RUN that gives core's lib the names the register opens."""
+#: The fixed path the step links to core's tree; each test moves it into its
+#: own tmp_path, so no test touches /opt.
+CORE_LINK = "/opt/rocm-sdk-core"
+
+
+def _one_tree_step(link) -> str:
+    """The recipe's RUN that gives core what an attached profiler needs, its
+    fixed path moved to ``link``."""
     text = (Path(__file__).parent.parent / "Containerfile").read_text()
     start = text.index("RUN core=")
-    end = text.index("    done\n", start) + len("    done\n")
-    return text[start + len("RUN ") : end].replace("\\\n", " ")  # as Docker joins
+    end = start
+    while text[end : text.index("\n", end)].endswith("\\"):
+        end = text.index("\n", end) + 1
+    step = text[start + len("RUN ") : text.index("\n", end)].replace("\\\n", " ")
+    assert step.count(CORE_LINK) == 3  # every use moved
+    return step.replace(CORE_LINK, str(link))  # as Docker joins
 
 
-def _run_step(site, files=()):
-    """The step run for real against a fake _rocm_sdk_core under ``site``,
-    first given ``files``."""
+#: devel's rocprof-attach, as the fake devel package holds it.
+ATTACH_TOOL = "#!/usr/bin/env python3\n# devel's rocprof-attach\n"
+
+
+def _run_step(site, files=(), link=None):
+    """The step run for real against fake _rocm_sdk_core and _rocm_sdk_devel
+    packages under ``site``, core's lib first given ``files``; devel's
+    package and tool are written only where a test left none. Its fixed
+    path goes to ``link``, by default ``site``/rocm-sdk-core."""
     lib = site / "_rocm_sdk_core" / "lib"
     lib.mkdir(parents=True, exist_ok=True)
+    (lib.parent / "bin").mkdir(exist_ok=True)
     (lib.parent / "__init__.py").write_text("")
+    devel = site / "_rocm_sdk_devel"
+    (devel / "bin").mkdir(parents=True, exist_ok=True)
+    for path, text in ((devel / "__init__.py", ""), (devel / "bin" / "rocprof-attach", ATTACH_TOOL)):
+        if not path.exists():
+            path.write_text(text)
     for name in files:
         (lib / name).write_text(name)
     done = subprocess.run(
-        ["sh", "-c", _one_tree_step()],
+        ["sh", "-c", _one_tree_step(link or site / "rocm-sdk-core")],
         env={**os.environ, "PYTHONPATH": str(site)},
         capture_output=True,
         text=True,
@@ -439,15 +461,20 @@ def _run_step(site, files=()):
     return done.returncode, lib
 
 
-BOTH = ["librocprofiler-sdk.so.1", "librocprofiler-sdk-attach.so.1"]
+NAMES = [
+    "librocprofiler-sdk.so.1",
+    "librocprofiler-sdk-attach.so.1",
+    "librocprofiler-sdk-rocattach.so.1",
+]
 
 
 def test_the_image_gives_core_the_names_the_register_opens(tmp_path):
-    """#643 G36 trial v4: core's rocprofiler-register opens these two by
-    bare name; with core's .so.1 alone its search fell to devel's copy."""
-    code, lib = _run_step(tmp_path, BOTH)
+    """#643 G36 trial v4: core's rocprofiler-register opens the first two by
+    bare name, and with core's .so.1 alone its search fell to devel's copy;
+    rocprof-attach opens the third by its unversioned name."""
+    code, lib = _run_step(tmp_path, NAMES)
     assert code == 0
-    for name in ("librocprofiler-sdk", "librocprofiler-sdk-attach"):
+    for name in ("librocprofiler-sdk", "librocprofiler-sdk-attach", "librocprofiler-sdk-rocattach"):
         link = lib / f"{name}.so"
         assert link.is_symlink() and os.readlink(link) == f"{name}.so.1"
     assert _run_step(tmp_path)[0] == 0  # again on the same tree: a no-op
@@ -461,7 +488,7 @@ def test_the_step_fails_the_build_when_core_lacks_a_library(tmp_path):
 
 
 def test_a_name_core_has_for_another_file_fails_the_build_unreplaced(tmp_path):
-    code, lib = _run_step(tmp_path, [*BOTH, "librocprofiler-sdk.so"])
+    code, lib = _run_step(tmp_path, [*NAMES, "librocprofiler-sdk.so"])
     assert code != 0
     assert (lib / "librocprofiler-sdk.so").read_text() == "librocprofiler-sdk.so"
 
@@ -477,7 +504,7 @@ def test_a_step_with_no_core_package_fails_before_touching_any_lib(tmp_path):
     work = tmp_path / "work"
     work.mkdir()
     done = subprocess.run(
-        ["sh", "-c", f"cd {work} && " + _one_tree_step()],
+        ["sh", "-c", f"cd {work} && " + _one_tree_step(tmp_path / "link")],
         env={
             **os.environ,
             "PYTHONPATH": str(tmp_path / "mask"),
@@ -507,5 +534,62 @@ def test_a_library_core_holds_only_as_a_link_out_of_its_lib_fails_the_build(
     lib = tmp_path / "site" / "_rocm_sdk_core" / "lib"
     lib.mkdir(parents=True)
     (lib / "librocprofiler-sdk.so.1").symlink_to(devel / "librocprofiler-sdk.so.1")
-    code, lib = _run_step(tmp_path / "site", ["librocprofiler-sdk-attach.so.1"])
+    code, lib = _run_step(tmp_path / "site", NAMES[1:])
     assert code != 0 and not (lib / "librocprofiler-sdk.so").is_symlink()
+
+
+def test_the_attach_tool_and_the_fixed_path_run_from_core(tmp_path):
+    """#643 G36 trial v5: the attaching process's SDK hands the target its
+    own path, so the tool runs from core: a copy of devel's rocprof-attach
+    (the script roots itself at its own real path) and the fixed path
+    naming core's tree."""
+    code, lib = _run_step(tmp_path, NAMES)
+    assert code == 0
+    tool = lib.parent / "bin" / "rocprof-attach"
+    assert not tool.is_symlink() and tool.read_text() == ATTACH_TOOL
+    link = tmp_path / "rocm-sdk-core"
+    assert link.is_symlink() and link.resolve() == lib.parent.resolve()
+    assert _run_step(tmp_path)[0] == 0  # again on the same tree: a no-op
+    assert tool.read_text() == ATTACH_TOOL and link.resolve() == lib.parent.resolve()
+
+
+def test_an_attach_tool_core_has_that_is_not_devel_s_fails_the_build_unreplaced(tmp_path):
+    tool = tmp_path / "_rocm_sdk_core" / "bin" / "rocprof-attach"
+    tool.parent.mkdir(parents=True)
+    tool.write_text("another build's tool\n")
+    code, _ = _run_step(tmp_path, NAMES)
+    assert code != 0 and tool.read_text() == "another build's tool\n"
+
+
+def test_an_attach_tool_core_holds_as_a_link_fails_the_build(tmp_path):
+    """A link to devel's script would root it at devel, as in trial v5."""
+    devel_tool = tmp_path / "_rocm_sdk_devel" / "bin" / "rocprof-attach"
+    devel_tool.parent.mkdir(parents=True)
+    devel_tool.write_text(ATTACH_TOOL)
+    tool = tmp_path / "_rocm_sdk_core" / "bin" / "rocprof-attach"
+    tool.parent.mkdir(parents=True)
+    tool.symlink_to(devel_tool)
+    code, _ = _run_step(tmp_path, NAMES)
+    assert code != 0 and tool.is_symlink()
+
+
+def test_a_fixed_path_naming_another_tree_fails_the_build_unreplaced(tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    link = tmp_path / "rocm-sdk-core"
+    link.symlink_to(other)
+    code, _ = _run_step(tmp_path, NAMES)
+    assert code != 0 and link.resolve() == other.resolve()
+
+
+def test_a_step_with_no_devel_package_fails_the_build_before_linking(tmp_path):
+    """No devel package, no attach tool to copy: the build stops before
+    touching core's lib. A package that refuses its import shadows any real
+    one this host has."""
+    mask = tmp_path / "_rocm_sdk_devel"
+    mask.mkdir()
+    (mask / "__init__.py").write_text('raise ImportError("masked by the test")\n')
+    code, lib = _run_step(tmp_path, NAMES)
+    assert code != 0
+    assert sorted(path.name for path in lib.iterdir()) == sorted(NAMES)
+    assert not (tmp_path / "rocm-sdk-core").exists()
