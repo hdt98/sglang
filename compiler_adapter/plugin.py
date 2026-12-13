@@ -11,6 +11,7 @@ from pathlib import Path
 
 from . import compat
 from .affinity import around_set_gpu_proc_affinity
+from .attach import mount_attach_route, start_attach_poller
 from .constants import (
     _HANDLE_RPC_TARGET,
     _HTTP_SETUP_TARGET,
@@ -194,6 +195,9 @@ def install() -> None:
         install_forward_progress_writer(
             scheduler, output_dir=output_dir, rank=rank, pid=os.getpid()
         )
+        # #643 G36: a profiler attaches to this rank only through the
+        # request file its poller reads, never through a control RPC.
+        start_attach_poller(output_dir, rank)
         return None
 
     def after_tokenizer_worker_init(
@@ -210,6 +214,7 @@ def install() -> None:
                 global_rank_count(parallel),
                 leaders=global_dp_size(parallel),
             )
+            mount_attach_route(app, output_dir, global_rank_count(parallel))
         return None
 
     def before_http_setup(*args, **kwargs):
@@ -246,6 +251,7 @@ def install() -> None:
                 global_rank_count(parallel),
                 leaders=global_dp_size(parallel),
             )
+            mount_attach_route(app, output_dir, global_rank_count(parallel))
         return None
 
     def around_handle_rpc_request(original, scheduler, recv_req, *args, **kwargs):

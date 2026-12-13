@@ -104,6 +104,7 @@ def test_the_record_schemas_are_the_compiler_s_bumped_versions():
         "compiler.forward_progress.v2",
         "compiler.prepare_request.v2",
         "compiler.sglang_membership.v4",
+        "compiler.sglang_attach_profiler.v1",
     }
 
 

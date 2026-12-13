@@ -1,0 +1,207 @@
+"""An external profiler attached to this engine's own rank processes (sonle5/nexus-compiler#643 G36).
+
+nexus-compiler asks for a profile after a timed window, while the engine
+keeps decoding: ``POST ATTACH_ROUTE`` with an argv that names the rank's
+process as ``{pid}``. The route writes one request under the control dir.
+Every rank's poller thread reads it within ``ATTACH_POLL_SECONDS`` and
+starts the argv once, with ``{pid}`` its own process id, without blocking
+its scheduler. The rank ends the tool once the request's duration and
+``ATTACH_GRACE_SECONDS`` have passed, and writes what happened. The route
+answers with every rank's record. The tool, its options and its files are
+the request's: the adapter names no profiler.
+
+No control RPC carries the request. Every control RPC ends in a barrier
+across the DP leaders, so one sent while the ranks decode would meet them
+mid-forward: the r22 deadlock the hot-reload route pauses for. Every node's
+ranks write their progress under the same control dir, so one request
+reaches every rank of a multi-node engine.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import signal
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from . import compat
+from .constants import (
+    ATTACH_GRACE_SECONDS,
+    ATTACH_MAX_MS,
+    ATTACH_POLL_SECONDS,
+    ATTACH_ROUTE,
+    ATTACH_SCHEMA,
+)
+from .records import _write_record
+from .relay import _acquire_file_lock, _release_file_lock
+
+#: The names an argv may hold, filled in by each rank.
+PLACEHOLDERS = ("{pid}", "{output_dir}", "{duration_ms}")
+_PLACEHOLDER = re.compile(r"\{[A-Za-z_]+\}")
+#: The most of a tool's stdout and stderr each rank keeps.
+TAIL_CHARS = 4000
+
+
+def attach_dir(control_dir: Path) -> Path:
+    return Path(control_dir) / "control" / "attach"
+
+
+def parse_attach_request(body) -> dict:
+    """The request's argv, duration and output dir, or ValueError naming
+    what is not an attach to the rank's own process for a bounded time."""
+    if not isinstance(body, dict):
+        raise ValueError("the body must be a JSON object")
+    argv = body.get("argv")
+    if (not isinstance(argv, list) or not argv
+            or not all(isinstance(arg, str) and arg for arg in argv)):
+        raise ValueError("argv must be a non-empty list of non-empty strings")
+    if not any("{pid}" in arg for arg in argv):
+        raise ValueError("argv must name the rank's own process as {pid}")
+    unknown = sorted({name for arg in argv for name in _PLACEHOLDER.findall(arg)}
+                     - set(PLACEHOLDERS))
+    if unknown:
+        raise ValueError(f"argv names {', '.join(unknown)}; only "
+                         f"{', '.join(PLACEHOLDERS)} are filled in")
+    duration = body.get("duration_ms")
+    if (isinstance(duration, bool) or not isinstance(duration, int)
+            or not 0 < duration <= ATTACH_MAX_MS):
+        raise ValueError(f"duration_ms must be an integer from 1 to {ATTACH_MAX_MS}")
+    output_dir = body.get("output_dir")
+    if (not isinstance(output_dir, str) or not output_dir.startswith("/")
+            or ".." in Path(output_dir).parts):
+        raise ValueError("output_dir must be an absolute path without ..")
+    return {"argv": argv, "duration_ms": duration, "output_dir": output_dir}
+
+
+def _tail(data: bytes | None) -> str:
+    return (data or b"").decode(errors="replace")[-TAIL_CHARS:]
+
+
+def run_attach(request: dict, control_dir: Path, rank: int,
+               grace_seconds: float = ATTACH_GRACE_SECONDS) -> dict:
+    """Start the request's argv for this rank and wait for it, ending it
+    (its whole process group) once the duration and the grace have passed;
+    write and return the rank's record."""
+    output_dir = f"{request['output_dir']}/rank-{rank}"
+    fill = {"{pid}": str(os.getpid()), "{output_dir}": output_dir,
+            "{duration_ms}": str(request["duration_ms"])}
+    argv = [_PLACEHOLDER.sub(lambda match: fill.get(match.group(0), match.group(0)), arg)
+            for arg in request["argv"]]
+    record = {"schema_version": ATTACH_SCHEMA, "attempt": request["attempt"], "rank": rank,
+              "pid": os.getpid(), "argv": argv, "output_dir": output_dir,
+              "returncode": None, "ended": False}
+    started = time.monotonic()
+    try:
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            out, err = process.communicate(
+                timeout=request["duration_ms"] / 1000 + grace_seconds)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            out, err = process.communicate()
+            record["ended"] = True
+        record.update(returncode=process.returncode, stdout=_tail(out), stderr=_tail(err))
+    except OSError as error:
+        record["error"] = f"{type(error).__name__}: {error}"
+    record["seconds"] = time.monotonic() - started
+    _write_record(attach_dir(control_dir) / request["attempt"] / f"rank-{rank}.json", record)
+    return record
+
+
+def start_attach_poller(control_dir: Path, rank: int, *,
+                        poll_seconds: float = ATTACH_POLL_SECONDS,
+                        grace_seconds: float = ATTACH_GRACE_SECONDS,
+                        clock=time.time) -> threading.Thread:
+    """This rank's poller: each request written after it started and not
+    yet expired runs once. A request an earlier boot left in the control
+    dir predates the poller and never runs."""
+    started = clock()
+    path = attach_dir(control_dir) / "request.json"
+
+    def poll() -> None:
+        handled = set()
+        while True:
+            try:
+                request = json.loads(path.read_text())
+            except (OSError, ValueError):
+                request = None
+            if (isinstance(request, dict) and request.get("attempt") not in handled
+                    and request.get("written_at", 0) >= started
+                    and clock() < request.get("expires_at", 0)):
+                handled.add(request["attempt"])
+                try:
+                    run_attach(request, control_dir, rank, grace_seconds)
+                except Exception as error:  # the poller outlives one bad request
+                    _write_record(attach_dir(control_dir) / str(request["attempt"])
+                                  / f"rank-{rank}.json",
+                                  {"schema_version": ATTACH_SCHEMA, "rank": rank,
+                                   "attempt": request["attempt"], "pid": os.getpid(),
+                                   "error": f"{type(error).__name__}: {error}"})
+            time.sleep(poll_seconds)
+
+    thread = threading.Thread(target=poll, name=f"compiler-attach-rank-{rank}", daemon=True)
+    thread.start()
+    return thread
+
+
+async def serve_attach(body, control_dir: Path, ranks: int, *,
+                       grace_seconds: float = ATTACH_GRACE_SECONDS,
+                       wait_seconds: float = 0.2, clock=time.time) -> tuple[dict, int]:
+    """Write one request and wait for every rank's record: 200 once each
+    rank answered (each record holds its tool's exit), 504 naming the ranks
+    still silent at the request's expiry, 409 while another attach runs,
+    400 for a request that is not a bounded attach to the rank."""
+    try:
+        parsed = parse_attach_request(body)
+    except ValueError as error:
+        return {"error": str(error)}, 400
+    directory = attach_dir(control_dir)
+    try:
+        lock = await _acquire_file_lock(directory / "attach.lock", 0)
+    except TimeoutError:
+        return {"error": "another attach is running"}, 409
+    try:
+        attempt = uuid.uuid4().hex
+        now = clock()
+        expires = (now + parsed["duration_ms"] / 1000 + grace_seconds
+                   + 2 * ATTACH_POLL_SECONDS)
+        _write_record(directory / "request.json",
+                      {"schema_version": ATTACH_SCHEMA, "attempt": attempt, **parsed,
+                       "written_at": now, "expires_at": expires})
+        while True:
+            found = {rank: directory / attempt / f"rank-{rank}.json" for rank in range(ranks)}
+            if all(path.exists() for path in found.values()) or clock() > expires:
+                break
+            await asyncio.sleep(wait_seconds)
+        records = [json.loads(path.read_text()) for path in found.values() if path.exists()]
+        missing = [rank for rank, path in found.items() if not path.exists()]
+        answer = {"attempt": attempt, "duration_ms": parsed["duration_ms"],
+                  "ranks": records, "missing_ranks": missing,
+                  "success": not missing and all(record.get("returncode") == 0
+                                                 for record in records)}
+        return answer, 504 if missing else 200
+    finally:
+        _release_file_lock(lock)
+
+
+def mount_attach_route(app, control_dir: Path, ranks: int) -> None:
+    """Serve ``ATTACH_ROUTE``, admin only, once per app."""
+    if getattr(app, "_compiler_attach_mounted", None) == ATTACH_ROUTE:
+        return
+    Body, ORJSONResponse = compat.fastapi()
+    compat.require_admin(ATTACH_ROUTE)
+
+    @app.post(ATTACH_ROUTE)
+    async def compiler_attach_profiler(body: dict = Body(...)):
+        answer, status = await serve_attach(body, control_dir, ranks)
+        return ORJSONResponse(answer, status_code=status)
+
+    app._compiler_attach_mounted = ATTACH_ROUTE
