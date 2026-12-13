@@ -66,11 +66,12 @@ RUN python3 -m pip install --no-deps --no-cache-dir /tmp/compiler_adapter \
 # librocprofiler-sdk-attach.so and librocprofiler-sdk.so by those names, and core holds only their
 # .so.1 files, so its search fell through to devel's: a second SDK, which the register refused when a
 # profiler attached ("ROCPROFILER_REGISTER_LIBRARY is already set to ... not overriding", G36 trial
-# v4). Core gets both names, each its own .so.1.
+# v4). Core gets both names, each its own .so.1, which must be core's own file.
 RUN core="$(python3 -c 'import _rocm_sdk_core, os; print(os.path.dirname(_rocm_sdk_core.__file__))')" \
  && cd "$core/lib" \
  && for name in librocprofiler-sdk librocprofiler-sdk-attach; do \
       test -f "$name.so.1" || exit 1; \
+      case "$(readlink -f "$name.so.1")" in "$(pwd -P)"/*) ;; *) exit 1 ;; esac; \
       test -e "$name.so" || ln -s "$name.so.1" "$name.so"; \
       test "$(readlink -f "$name.so")" = "$(readlink -f "$name.so.1")" || exit 1; \
     done

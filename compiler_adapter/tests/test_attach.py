@@ -468,11 +468,44 @@ def test_a_name_core_has_for_another_file_fails_the_build_unreplaced(tmp_path):
 
 def test_a_step_with_no_core_package_fails_before_touching_any_lib(tmp_path):
     """If _rocm_sdk_core cannot be imported the step stops at once, never
-    linking into another directory."""
+    linking into another directory. A package that refuses its import
+    shadows any real one this host has, so the step meets the failure
+    whatever is installed."""
+    mask = tmp_path / "mask" / "_rocm_sdk_core"
+    mask.mkdir(parents=True)
+    (mask / "__init__.py").write_text('raise ImportError("masked by the test")\n')
+    work = tmp_path / "work"
+    work.mkdir()
     done = subprocess.run(
-        ["sh", "-c", f"cd {tmp_path} && " + _one_tree_step()],
-        env={**os.environ, "PYTHONPATH": str(tmp_path / "none")},
+        ["sh", "-c", f"cd {work} && " + _one_tree_step()],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(tmp_path / "mask"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
         capture_output=True,
         text=True,
     )
-    assert done.returncode != 0 and list(tmp_path.iterdir()) == []
+    assert done.returncode != 0 and "masked by the test" in done.stderr
+    # nothing anywhere but the mask itself
+    assert sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*")) == [
+        Path("mask"),
+        Path("mask/_rocm_sdk_core"),
+        Path("mask/_rocm_sdk_core/__init__.py"),
+        Path("work"),
+    ]
+
+
+def test_a_library_core_holds_only_as_a_link_out_of_its_lib_fails_the_build(
+    tmp_path,
+):
+    """One tree: each .so.1 must be core's own file. A base whose .so.1 is a
+    link into another tree would pass the name check and keep two trees."""
+    devel = tmp_path / "devel"
+    devel.mkdir()
+    (devel / "librocprofiler-sdk.so.1").write_text("devel")
+    lib = tmp_path / "site" / "_rocm_sdk_core" / "lib"
+    lib.mkdir(parents=True)
+    (lib / "librocprofiler-sdk.so.1").symlink_to(devel / "librocprofiler-sdk.so.1")
+    code, lib = _run_step(tmp_path / "site", ["librocprofiler-sdk-attach.so.1"])
+    assert code != 0 and not (lib / "librocprofiler-sdk.so").is_symlink()
