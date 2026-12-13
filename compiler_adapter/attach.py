@@ -29,10 +29,12 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 from . import compat
 from .constants import (
     ATTACH_GRACE_SECONDS,
+    ATTACH_KILL_WAIT_SECONDS,
     ATTACH_MAX_MS,
     ATTACH_POLL_SECONDS,
     ATTACH_ROUTE,
@@ -53,16 +55,22 @@ def attach_dir(control_dir: Path) -> Path:
 
 
 def _argv(argv) -> list[str]:
-    if (not isinstance(argv, list) or not argv
-            or not all(isinstance(arg, str) and arg for arg in argv)):
+    if (
+        not isinstance(argv, list)
+        or not argv
+        or not all(isinstance(arg, str) and arg for arg in argv)
+    ):
         raise ValueError("each argv must be a non-empty list of non-empty strings")
     if not any("{pid}" in arg for arg in argv):
         raise ValueError("each argv must name the rank's own process as {pid}")
-    unknown = sorted({name for arg in argv for name in _PLACEHOLDER.findall(arg)}
-                     - set(PLACEHOLDERS))
+    unknown = sorted(
+        {name for arg in argv for name in _PLACEHOLDER.findall(arg)} - set(PLACEHOLDERS)
+    )
     if unknown:
-        raise ValueError(f"an argv names {', '.join(unknown)}; only "
-                         f"{', '.join(PLACEHOLDERS)} are filled in")
+        raise ValueError(
+            f"an argv names {', '.join(unknown)}; only "
+            f"{', '.join(PLACEHOLDERS)} are filled in"
+        )
     return argv
 
 
@@ -77,12 +85,18 @@ def parse_attach_request(body) -> dict:
         raise ValueError("argvs must be a non-empty list of argvs")
     argvs = [_argv(argv) for argv in argvs]
     duration = body.get("duration_ms")
-    if (isinstance(duration, bool) or not isinstance(duration, int)
-            or not 0 < duration <= ATTACH_MAX_MS):
+    if (
+        isinstance(duration, bool)
+        or not isinstance(duration, int)
+        or not 0 < duration <= ATTACH_MAX_MS
+    ):
         raise ValueError(f"duration_ms must be an integer from 1 to {ATTACH_MAX_MS}")
     output_dir = body.get("output_dir")
-    if (not isinstance(output_dir, str) or not output_dir.startswith("/")
-            or ".." in Path(output_dir).parts):
+    if (
+        not isinstance(output_dir, str)
+        or not output_dir.startswith("/")
+        or ".." in Path(output_dir).parts
+    ):
         raise ValueError("output_dir must be an absolute path without ..")
     return {"argvs": argvs, "duration_ms": duration, "output_dir": output_dir}
 
@@ -91,47 +105,104 @@ def _tail(data: bytes | None) -> str:
     return (data or b"").decode(errors="replace")[-TAIL_CHARS:]
 
 
-def run_attach(request: dict, control_dir: Path, rank: int,
-               grace_seconds: float = ATTACH_GRACE_SECONDS) -> dict:
+def _record(attempt, rank: int, **values) -> dict:
+    """A rank's record with every field of its schema, those not known
+    empty: an answer's consumer reads the same fields from a failure."""
+    return {
+        "schema_version": ATTACH_SCHEMA,
+        "attempt": attempt,
+        "rank": rank,
+        "pid": os.getpid(),
+        "argv_index": None,
+        "argv": None,
+        "output_dir": None,
+        "returncode": None,
+        "ended": False,
+        "seconds": None,
+        "stdout": "",
+        "stderr": "",
+        "error": None,
+        **values,
+    }
+
+
+def run_attach(
+    request: dict,
+    control_dir: Path,
+    rank: int,
+    grace_seconds: float = ATTACH_GRACE_SECONDS,
+    kill_wait_seconds: float = ATTACH_KILL_WAIT_SECONDS,
+) -> dict:
     """Start this rank's argv of the request (``rank`` mod their count)
     and wait for it, ending it (its whole process group) once the duration
-    and the grace have passed; write and return the rank's record."""
+    and the grace have passed; write and return the rank's record. The
+    wait for an ended tool's pipes is bounded too: a helper outside its
+    group can hold them, and the rank then closes them and goes on."""
     output_dir = f"{request['output_dir']}/rank-{rank}"
-    fill = {"{pid}": str(os.getpid()), "{output_dir}": output_dir,
-            "{duration_ms}": str(request["duration_ms"])}
+    fill = {
+        "{pid}": str(os.getpid()),
+        "{output_dir}": output_dir,
+        "{duration_ms}": str(request["duration_ms"]),
+    }
     index = rank % len(request["argvs"])
-    argv = [_PLACEHOLDER.sub(lambda match: fill.get(match.group(0), match.group(0)), arg)
-            for arg in request["argvs"][index]]
-    record = {"schema_version": ATTACH_SCHEMA, "attempt": request["attempt"], "rank": rank,
-              "pid": os.getpid(), "argv_index": index, "argv": argv,
-              "output_dir": output_dir, "returncode": None, "ended": False}
+    argv = [
+        _PLACEHOLDER.sub(lambda match: fill.get(match.group(0), match.group(0)), arg)
+        for arg in request["argvs"][index]
+    ]
+    record = _record(
+        request["attempt"], rank, argv_index=index, argv=argv, output_dir=output_dir
+    )
     started = time.monotonic()
     try:
         Path(output_dir).mkdir(parents=True, exist_ok=True)
-        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, start_new_session=True)
+        process = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
         try:
             out, err = process.communicate(
-                timeout=request["duration_ms"] / 1000 + grace_seconds)
+                timeout=request["duration_ms"] / 1000 + grace_seconds
+            )
         except subprocess.TimeoutExpired:
+            record["ended"] = True
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:  # its group left at the bound
                 pass
-            out, err = process.communicate()
-            record["ended"] = True
-        record.update(returncode=process.returncode, stdout=_tail(out), stderr=_tail(err))
+            try:
+                out, err = process.communicate(timeout=kill_wait_seconds)
+            except subprocess.TimeoutExpired as held:  # a helper holds the pipes
+                out, err = held.output, held.stderr
+                for stream in (process.stdout, process.stderr):
+                    stream.close()
+                try:
+                    process.wait(timeout=kill_wait_seconds)
+                except subprocess.TimeoutExpired:
+                    pass
+        record.update(
+            returncode=process.returncode, stdout=_tail(out), stderr=_tail(err)
+        )
     except OSError as error:
         record["error"] = f"{type(error).__name__}: {error}"
     record["seconds"] = time.monotonic() - started
-    _write_record(attach_dir(control_dir) / request["attempt"] / f"rank-{rank}.json", record)
+    _write_record(
+        attach_dir(control_dir) / request["attempt"] / f"rank-{rank}.json", record
+    )
     return record
 
 
-def start_attach_poller(control_dir: Path, rank: int, *,
-                        poll_seconds: float = ATTACH_POLL_SECONDS,
-                        grace_seconds: float = ATTACH_GRACE_SECONDS,
-                        clock=time.time) -> threading.Thread:
+def start_attach_poller(
+    control_dir: Path,
+    rank: int,
+    *,
+    poll_seconds: float = ATTACH_POLL_SECONDS,
+    grace_seconds: float = ATTACH_GRACE_SECONDS,
+    kill_wait_seconds: float = ATTACH_KILL_WAIT_SECONDS,
+    clock=time.time,
+) -> threading.Thread:
     """This rank's poller: each request written after it started and not
     yet expired runs once. A request an earlier boot left in the control
     dir predates the poller and never runs."""
@@ -145,28 +216,46 @@ def start_attach_poller(control_dir: Path, rank: int, *,
                 request = json.loads(path.read_text())
             except (OSError, ValueError):
                 request = None
-            if (isinstance(request, dict) and request.get("attempt") not in handled
-                    and request.get("written_at", 0) >= started
-                    and clock() < request.get("expires_at", 0)):
+            if (
+                isinstance(request, dict)
+                and request.get("attempt") not in handled
+                and request.get("written_at", 0) >= started
+                and clock() < request.get("expires_at", 0)
+            ):
                 handled.add(request["attempt"])
                 try:
-                    run_attach(request, control_dir, rank, grace_seconds)
+                    run_attach(
+                        request, control_dir, rank, grace_seconds, kill_wait_seconds
+                    )
                 except Exception as error:  # the poller outlives one bad request
-                    _write_record(attach_dir(control_dir) / str(request["attempt"])
-                                  / f"rank-{rank}.json",
-                                  {"schema_version": ATTACH_SCHEMA, "rank": rank,
-                                   "attempt": request["attempt"], "pid": os.getpid(),
-                                   "error": f"{type(error).__name__}: {error}"})
+                    _write_record(
+                        attach_dir(control_dir)
+                        / str(request["attempt"])
+                        / f"rank-{rank}.json",
+                        _record(
+                            request["attempt"],
+                            rank,
+                            error=f"{type(error).__name__}: {error}",
+                        ),
+                    )
             time.sleep(poll_seconds)
 
-    thread = threading.Thread(target=poll, name=f"compiler-attach-rank-{rank}", daemon=True)
+    thread = threading.Thread(
+        target=poll, name=f"compiler-attach-rank-{rank}", daemon=True
+    )
     thread.start()
     return thread
 
 
-async def serve_attach(body, control_dir: Path, ranks: int, *,
-                       grace_seconds: float = ATTACH_GRACE_SECONDS,
-                       wait_seconds: float = 0.2, clock=time.time) -> tuple[dict, int]:
+async def serve_attach(
+    body,
+    control_dir: Path,
+    ranks: int,
+    *,
+    grace_seconds: float = ATTACH_GRACE_SECONDS,
+    wait_seconds: float = 0.2,
+    clock=time.time,
+) -> tuple[dict, int]:
     """Write one request and wait for every rank's record: 200 once each
     rank answered (each record holds its tool's exit), 504 naming the ranks
     still silent at the request's expiry, 409 while another attach runs,
@@ -183,22 +272,40 @@ async def serve_attach(body, control_dir: Path, ranks: int, *,
     try:
         attempt = uuid.uuid4().hex
         now = clock()
-        expires = (now + parsed["duration_ms"] / 1000 + grace_seconds
-                   + 2 * ATTACH_POLL_SECONDS)
-        _write_record(directory / "request.json",
-                      {"schema_version": ATTACH_SCHEMA, "attempt": attempt, **parsed,
-                       "written_at": now, "expires_at": expires})
+        expires = (
+            now + parsed["duration_ms"] / 1000 + grace_seconds + 2 * ATTACH_POLL_SECONDS
+        )
+        _write_record(
+            directory / "request.json",
+            {
+                "schema_version": ATTACH_SCHEMA,
+                "attempt": attempt,
+                **parsed,
+                "written_at": now,
+                "expires_at": expires,
+            },
+        )
         while True:
-            found = {rank: directory / attempt / f"rank-{rank}.json" for rank in range(ranks)}
+            found = {
+                rank: directory / attempt / f"rank-{rank}.json" for rank in range(ranks)
+            }
             if all(path.exists() for path in found.values()) or clock() > expires:
                 break
             await asyncio.sleep(wait_seconds)
-        records = [json.loads(path.read_text()) for path in found.values() if path.exists()]
-        missing = [rank for rank, path in found.items() if not path.exists()]
-        answer = {"attempt": attempt, "duration_ms": parsed["duration_ms"],
-                  "ranks": records, "missing_ranks": missing,
-                  "success": not missing and all(record.get("returncode") == 0
-                                                 for record in records)}
+        records, missing = [], []
+        for rank, path in found.items():  # each file read once: one snapshot
+            try:
+                records.append(json.loads(path.read_text()))
+            except FileNotFoundError:
+                missing.append(rank)
+        answer = {
+            "attempt": attempt,
+            "duration_ms": parsed["duration_ms"],
+            "ranks": records,
+            "missing_ranks": missing,
+            "success": len(records) == ranks
+            and all(record.get("returncode") == 0 for record in records),
+        }
         return answer, 504 if missing else 200
     finally:
         _release_file_lock(lock)
@@ -212,7 +319,9 @@ def mount_attach_route(app, control_dir: Path, ranks: int) -> None:
     compat.require_admin(ATTACH_ROUTE)
 
     @app.post(ATTACH_ROUTE)
-    async def compiler_attach_profiler(body: dict = Body(...)):
+    async def compiler_attach_profiler(body: Any = Body(None)):
+        # Any JSON value reaches the parser, which answers 400 for what is
+        # not an attach request; a dict body alone would be FastAPI's 422.
         answer, status = await serve_attach(body, control_dir, ranks)
         return ORJSONResponse(answer, status_code=status)
 

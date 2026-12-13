@@ -9,6 +9,7 @@ which process it was asked to attach to and where it was told to write.
 import asyncio
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -18,32 +19,62 @@ import pytest
 
 from compiler_adapter import attach, constants
 
-WRITE = [sys.executable, "-c",
-         "import sys, pathlib; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])",
-         "{output_dir}/attached", "{pid} {duration_ms}"]
+SCHEMA_FIELDS = {
+    "schema_version",
+    "attempt",
+    "rank",
+    "pid",
+    "argv_index",
+    "argv",
+    "output_dir",
+    "returncode",
+    "ended",
+    "seconds",
+    "stdout",
+    "stderr",
+    "error",
+}
+WRITE = [
+    sys.executable,
+    "-c",
+    "import sys, pathlib; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])",
+    "{output_dir}/attached",
+    "{pid} {duration_ms}",
+]
 
 
 def body(argv=WRITE, **changes):
-    return {"argvs": [argv], "duration_ms": 50, "output_dir": "/evidence/profile/kr-j", **changes}
+    return {
+        "argvs": [argv],
+        "duration_ms": 50,
+        "output_dir": "/evidence/profile/kr-j",
+        **changes,
+    }
 
 
-@pytest.mark.parametrize("bad, said", [
-    ([], "JSON object"),
-    (body(argvs=WRITE), "non-empty list"),
-    (body(argvs=[]), "argvs must be"),
-    (body(argv="rocprofv3 --attach {pid}"), "non-empty list"),
-    (body(argv=[]), "non-empty list"),
-    (body(argv=["rocprofv3", ""]), "non-empty list"),
-    (body(argv=["rocprofv3", "--attach", "1234"]), "own process as {pid}"),
-    (body(argvs=[WRITE, ["rocprofv3", "--attach", "1234"]]), "own process as {pid}"),
-    (body(argv=["rocprofv3", "--attach", "{pid}", "-d", "{host}"]), "{host}"),
-    (body(duration_ms=0), "duration_ms"),
-    (body(duration_ms=constants.ATTACH_MAX_MS + 1), "duration_ms"),
-    (body(duration_ms=True), "duration_ms"),
-    (body(duration_ms=50.0), "duration_ms"),
-    (body(output_dir="evidence/x"), "absolute"),
-    (body(output_dir="/evidence/../etc"), "absolute"),
-])
+@pytest.mark.parametrize(
+    "bad, said",
+    [
+        ([], "JSON object"),
+        (body(argvs=WRITE), "non-empty list"),
+        (body(argvs=[]), "argvs must be"),
+        (body(argv="rocprofv3 --attach {pid}"), "non-empty list"),
+        (body(argv=[]), "non-empty list"),
+        (body(argv=["rocprofv3", ""]), "non-empty list"),
+        (body(argv=["rocprofv3", "--attach", "1234"]), "own process as {pid}"),
+        (
+            body(argvs=[WRITE, ["rocprofv3", "--attach", "1234"]]),
+            "own process as {pid}",
+        ),
+        (body(argv=["rocprofv3", "--attach", "{pid}", "-d", "{host}"]), "{host}"),
+        (body(duration_ms=0), "duration_ms"),
+        (body(duration_ms=constants.ATTACH_MAX_MS + 1), "duration_ms"),
+        (body(duration_ms=True), "duration_ms"),
+        (body(duration_ms=50.0), "duration_ms"),
+        (body(output_dir="evidence/x"), "absolute"),
+        (body(output_dir="/evidence/../etc"), "absolute"),
+    ],
+)
 def test_a_request_that_is_not_a_bounded_attach_to_the_rank_is_refused(bad, said):
     with pytest.raises(ValueError, match=said.replace("{", r"\{").replace("}", r"\}")):
         attach.parse_attach_request(bad)
@@ -51,13 +82,17 @@ def test_a_request_that_is_not_a_bounded_attach_to_the_rank_is_refused(bad, said
 
 def test_the_longest_attach_and_every_placeholder_are_accepted():
     parsed = attach.parse_attach_request(body(duration_ms=constants.ATTACH_MAX_MS))
-    assert parsed == {"argvs": [WRITE], "duration_ms": constants.ATTACH_MAX_MS,
-                      "output_dir": "/evidence/profile/kr-j"}
+    assert parsed == {
+        "argvs": [WRITE],
+        "duration_ms": constants.ATTACH_MAX_MS,
+        "output_dir": "/evidence/profile/kr-j",
+    }
 
 
 def serve(control, ranks, request, **kwargs):
-    return asyncio.run(attach.serve_attach(request, control, ranks, wait_seconds=0.02,
-                                           **kwargs))
+    return asyncio.run(
+        attach.serve_attach(request, control, ranks, wait_seconds=0.02, **kwargs)
+    )
 
 
 def test_each_rank_runs_the_request_once_on_its_own_pid_and_dir(tmp_path):
@@ -75,17 +110,27 @@ def test_each_rank_runs_the_request_once_on_its_own_pid_and_dir(tmp_path):
     time.sleep(0.2)  # several more polls of the same request
     written = sorted((control / "control" / "attach").glob("*/rank-*.json"))
     assert len(written) == 2
-    assert all(json.loads(path.read_text())["seconds"] == by_rank[int(path.stem[5:])]["seconds"]
-               for path in written)
+    assert all(
+        json.loads(path.read_text())["seconds"]
+        == by_rank[int(path.stem[5:])]["seconds"]
+        for path in written
+    )
 
 
 def test_a_request_from_before_the_poller_started_never_runs(tmp_path):
     control, out = tmp_path / "control", tmp_path / "out"
     directory = attach.attach_dir(control)
     directory.mkdir(parents=True)
-    (directory / "request.json").write_text(json.dumps({
-        "attempt": "old", **body(output_dir=str(out)),
-        "written_at": time.time() - 5, "expires_at": time.time() + 600}))
+    (directory / "request.json").write_text(
+        json.dumps(
+            {
+                "attempt": "old",
+                **body(output_dir=str(out)),
+                "written_at": time.time() - 5,
+                "expires_at": time.time() + 600,
+            }
+        )
+    )
     attach.start_attach_poller(control, 0, poll_seconds=0.02)
     time.sleep(0.3)
     assert not (directory / "old").exists() and not out.exists()
@@ -95,12 +140,19 @@ def test_an_expired_request_never_runs(tmp_path):
     control, out = tmp_path / "control", tmp_path / "out"
     now = [1000.0]
     attach.start_attach_poller(control, 0, poll_seconds=0.02, clock=lambda: now[0])
+    now[0] = 1002.0  # expired before the poller can read it
     directory = attach.attach_dir(control)
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "request.json").write_text(json.dumps({
-        "attempt": "late", **body(output_dir=str(out)),
-        "written_at": 1001.0, "expires_at": 1002.0}))
-    now[0] = 1002.0
+    (directory / "request.json").write_text(
+        json.dumps(
+            {
+                "attempt": "late",
+                **body(output_dir=str(out)),
+                "written_at": 1001.0,
+                "expires_at": 1002.0,
+            }
+        )
+    )
     time.sleep(0.3)
     assert not (directory / "late").exists() and not out.exists()
 
@@ -109,12 +161,18 @@ def test_a_tool_that_outlives_its_bound_is_ended_with_its_children(tmp_path):
     control, out = tmp_path / "control", tmp_path / "out"
     marker = tmp_path / "child-alive"
     # the tool starts a child that would write the marker after 3 s, then waits on it
-    spawn = (f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', "
-             f"'import time, pathlib; time.sleep(3); pathlib.Path(r\"{marker}\").write_text(\"x\")']).wait()")
+    spawn = (
+        f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', "
+        f'\'import time, pathlib; time.sleep(3); pathlib.Path(r"{marker}").write_text("x")\']).wait()'
+    )
     attach.start_attach_poller(control, 0, poll_seconds=0.02, grace_seconds=0.3)
     started = time.monotonic()
-    answer, status = serve(control, 1, body(argv=[sys.executable, "-c", spawn, "{pid}"],
-                                            output_dir=str(out)), grace_seconds=0.3)
+    answer, status = serve(
+        control,
+        1,
+        body(argv=[sys.executable, "-c", spawn, "{pid}"], output_dir=str(out)),
+        grace_seconds=0.3,
+    )
     assert status == 200 and not answer["success"]
     record = answer["ranks"][0]
     assert record["ended"] and record["returncode"] != 0
@@ -127,7 +185,9 @@ def test_a_rank_with_no_answer_is_named_at_the_request_s_expiry(tmp_path):
     control, out = tmp_path / "control", tmp_path / "out"
     attach.start_attach_poller(control, 0, poll_seconds=0.02)
     clock = time.time
-    answer, status = serve(control, 2, body(output_dir=str(out)), grace_seconds=0.2, clock=clock)
+    answer, status = serve(
+        control, 2, body(output_dir=str(out)), grace_seconds=0.2, clock=clock
+    )
     assert status == 504 and answer["missing_ranks"] == [1] and not answer["success"]
     assert [record["rank"] for record in answer["ranks"]] == [0]
 
@@ -135,11 +195,16 @@ def test_a_rank_with_no_answer_is_named_at_the_request_s_expiry(tmp_path):
 def test_a_tool_that_cannot_start_is_recorded(tmp_path):
     control, out = tmp_path / "control", tmp_path / "out"
     attach.start_attach_poller(control, 0, poll_seconds=0.02)
-    answer, status = serve(control, 1, body(argv=[str(tmp_path / "no-such-tool"), "{pid}"],
-                                            output_dir=str(out)))
+    answer, status = serve(
+        control,
+        1,
+        body(argv=[str(tmp_path / "no-such-tool"), "{pid}"], output_dir=str(out)),
+    )
     assert status == 200 and not answer["success"]
-    assert answer["ranks"][0]["returncode"] is None
-    assert "FileNotFoundError" in answer["ranks"][0]["error"]
+    record = answer["ranks"][0]
+    assert set(record) == SCHEMA_FIELDS
+    assert record["returncode"] is None and record["stdout"] == record["stderr"] == ""
+    assert "FileNotFoundError" in record["error"]
 
 
 def test_a_refused_request_writes_nothing(tmp_path):
@@ -154,8 +219,11 @@ def test_a_second_request_while_one_runs_is_409(tmp_path):
     attach.start_attach_poller(control, 0, poll_seconds=0.02)
     sleep = [sys.executable, "-c", "import time; time.sleep(1)", "{pid}"]
     first = {}
-    thread = threading.Thread(target=lambda: first.update(
-        answer=serve(control, 1, body(argv=sleep, output_dir=str(out)))))
+    thread = threading.Thread(
+        target=lambda: first.update(
+            answer=serve(control, 1, body(argv=sleep, output_dir=str(out)))
+        )
+    )
     thread.start()
     time.sleep(0.3)
     answer, status = serve(control, 1, body(output_dir=str(out)))
@@ -171,17 +239,25 @@ def test_the_route_is_admin_only_and_answers_the_attach(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
     levels = {}
-    monkeypatch.setitem(sys.modules, "sglang.srt.utils.auth", types.SimpleNamespace(
-        AUTH_LEVELS=levels, AuthLevel=types.SimpleNamespace(ADMIN_FORCE="admin_force")))
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.utils.auth",
+        types.SimpleNamespace(
+            AUTH_LEVELS=levels,
+            AuthLevel=types.SimpleNamespace(ADMIN_FORCE="admin_force"),
+        ),
+    )
     app = FastAPI()
     attach.mount_attach_route(app, tmp_path / "control", 1)
     attach.mount_attach_route(app, tmp_path / "control", 1)
     assert levels == {constants.ATTACH_ROUTE: "admin_force"}
-    assert [route.path for route in app.routes if route.path == constants.ATTACH_ROUTE] == [
-        constants.ATTACH_ROUTE]
+    assert [
+        route.path for route in app.routes if route.path == constants.ATTACH_ROUTE
+    ] == [constants.ATTACH_ROUTE]
     attach.start_attach_poller(tmp_path / "control", 0, poll_seconds=0.02)
-    answer = TestClient(app).post(constants.ATTACH_ROUTE,
-                                  json=body(output_dir=str(tmp_path / "out")))
+    answer = TestClient(app).post(
+        constants.ATTACH_ROUTE, json=body(output_dir=str(tmp_path / "out"))
+    )
     assert answer.status_code == 200 and answer.json()["success"]
     assert answer.json()["ranks"][0]["pid"] == os.getpid()
 
@@ -191,10 +267,111 @@ def test_rank_k_runs_argv_k_mod_their_count(tmp_path):
     other = [*WRITE[:-1], "other {pid}"]
     for rank in (0, 1, 2):
         attach.start_attach_poller(control, rank, poll_seconds=0.02)
-    answer, status = serve(control, 3, {**body(output_dir=str(out)), "argvs": [WRITE, other]})
+    answer, status = serve(
+        control, 3, {**body(output_dir=str(out)), "argvs": [WRITE, other]}
+    )
     assert status == 200 and answer["success"]
     assert {record["rank"]: record["argv_index"] for record in answer["ranks"]} == {
-        0: 0, 1: 1, 2: 0}
+        0: 0,
+        1: 1,
+        2: 0,
+    }
     pid = os.getpid()
     assert [(out / f"rank-{rank}" / "attached").read_text() for rank in (0, 1, 2)] == [
-        f"{pid} 50", f"other {pid}", f"{pid} 50"]
+        f"{pid} 50",
+        f"other {pid}",
+        f"{pid} 50",
+    ]
+
+
+def test_every_record_holds_every_schema_field(tmp_path):
+    control, out = tmp_path / "control", tmp_path / "out"
+    attach.start_attach_poller(control, 0, poll_seconds=0.02)
+    answer, status = serve(control, 1, body(output_dir=str(out)))
+    assert status == 200 and set(answer["ranks"][0]) == SCHEMA_FIELDS
+    assert answer["ranks"][0]["error"] is None
+
+
+def test_a_request_the_rank_could_not_run_is_still_a_full_record(tmp_path, monkeypatch):
+    control, out = tmp_path / "control", tmp_path / "out"
+
+    def broken(*args, **kwargs):
+        raise KeyError("argvs")
+
+    monkeypatch.setattr(attach, "run_attach", broken)
+    attach.start_attach_poller(control, 0, poll_seconds=0.02)
+    answer, status = serve(control, 1, body(output_dir=str(out)))
+    record = answer["ranks"][0]
+    assert status == 200 and not answer["success"]
+    assert set(record) == SCHEMA_FIELDS and record["error"] == "KeyError: 'argvs'"
+    assert record["stdout"] == "" and record["returncode"] is None
+
+
+def test_a_helper_holding_the_pipes_past_the_kill_never_stalls_the_rank(tmp_path):
+    """The tool starts a helper in a session of its own, outside the group
+    the rank ends, which keeps the tool's stdout and stderr open: the rank
+    closes them after its bounded wait, writes its record, and runs the
+    next request."""
+    control, out = tmp_path / "control", tmp_path / "out"
+    helper = tmp_path / "helper.pid"
+    escape = (
+        f"import os, subprocess, sys, time; child = subprocess.Popen([sys.executable, '-c', "
+        f"'import time; time.sleep(30)'], start_new_session=True); "
+        f"open(r'{helper}', 'w').write(str(child.pid)); print('started', flush=True); "
+        f"time.sleep(30)"
+    )
+    attach.start_attach_poller(
+        control, 0, poll_seconds=0.02, grace_seconds=0.3, kill_wait_seconds=0.3
+    )
+    try:
+        started = time.monotonic()
+        answer, status = serve(
+            control,
+            1,
+            body(argv=[sys.executable, "-c", escape, "{pid}"], output_dir=str(out)),
+            grace_seconds=0.3,
+        )
+        assert status == 200 and answer["ranks"][0]["ended"]
+        assert answer["ranks"][0]["stdout"] == "started\n"
+        assert time.monotonic() - started < 5
+        answer, status = serve(control, 1, body(output_dir=str(out)))
+        assert status == 200 and answer["success"]  # the rank's poller still runs
+    finally:
+        if helper.exists():
+            os.kill(int(helper.read_text()), signal.SIGKILL)
+
+
+def test_a_rank_whose_record_is_gone_when_read_is_missing(tmp_path, monkeypatch):
+    """Missing ranks are those whose record the answer could not read, in
+    the same pass that reads the others: never a 200 that drops one."""
+    control = tmp_path / "control"
+    monkeypatch.setattr(
+        attach.Path, "exists", lambda path: True
+    )  # every record "there"
+    answer, status = serve(
+        control, 2, body(output_dir=str(tmp_path / "out")), grace_seconds=0.1
+    )
+    assert status == 504 and answer["missing_ranks"] == [0, 1]
+    assert answer["ranks"] == [] and not answer["success"]
+
+
+@pytest.mark.parametrize("payload", [[], "argvs", None, 7])
+def test_the_route_answers_400_for_a_body_that_is_not_an_object(
+    tmp_path, monkeypatch, payload
+):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.utils.auth",
+        types.SimpleNamespace(
+            AUTH_LEVELS={}, AuthLevel=types.SimpleNamespace(ADMIN_FORCE="admin_force")
+        ),
+    )
+    app = FastAPI()
+    attach.mount_attach_route(app, tmp_path / "control", 1)
+    answer = TestClient(app).post(constants.ATTACH_ROUTE, json=payload)
+    assert answer.status_code == 400 and "JSON object" in answer.json()["error"]
