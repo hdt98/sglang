@@ -447,7 +447,10 @@ def _run_step(site, files=(), link=None):
     (lib.parent / "__init__.py").write_text("")
     devel = site / "_rocm_sdk_devel"
     (devel / "bin").mkdir(parents=True, exist_ok=True)
-    for path, text in ((devel / "__init__.py", ""), (devel / "bin" / "rocprof-attach", ATTACH_TOOL)):
+    for path, text in (
+        (devel / "__init__.py", ""),
+        (devel / "bin" / "rocprof-attach", ATTACH_TOOL),
+    ):
         if not path.exists():
             path.write_text(text)
     for name in files:
@@ -474,7 +477,11 @@ def test_the_image_gives_core_the_names_the_register_opens(tmp_path):
     rocprof-attach opens the third by its unversioned name."""
     code, lib = _run_step(tmp_path, NAMES)
     assert code == 0
-    for name in ("librocprofiler-sdk", "librocprofiler-sdk-attach", "librocprofiler-sdk-rocattach"):
+    for name in (
+        "librocprofiler-sdk",
+        "librocprofiler-sdk-attach",
+        "librocprofiler-sdk-rocattach",
+    ):
         link = lib / f"{name}.so"
         assert link.is_symlink() and os.readlink(link) == f"{name}.so.1"
     assert _run_step(tmp_path)[0] == 0  # again on the same tree: a no-op
@@ -553,7 +560,9 @@ def test_the_attach_tool_and_the_fixed_path_run_from_core(tmp_path):
     assert tool.read_text() == ATTACH_TOOL and link.resolve() == lib.parent.resolve()
 
 
-def test_an_attach_tool_core_has_that_is_not_devel_s_fails_the_build_unreplaced(tmp_path):
+def test_an_attach_tool_core_has_that_is_not_devel_s_fails_the_build_unreplaced(
+    tmp_path,
+):
     tool = tmp_path / "_rocm_sdk_core" / "bin" / "rocprof-attach"
     tool.parent.mkdir(parents=True)
     tool.write_text("another build's tool\n")
