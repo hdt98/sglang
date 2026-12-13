@@ -82,8 +82,17 @@ int main(int, char** argv) {
     window[9] = c;
     std::unordered_map<uint64_t, KcSymbol> symbols;
     symbols[42] = KcSymbol{"void gemm<float, 2>(\"x\", int)", 48, 216, 112};
+    // a full window: a dispatch past its cap is refused, its header and its values alike, and
+    // the caller counts it once; a dispatch already in it still takes its values
+    std::map<uint64_t, KcDispatch> full;
+    uint64_t over_cap = 0;
+    kc_slot(full, 1, 2)->has_header = true;
+    kc_slot(full, 2, 2)->has_header = true;
+    if (kc_slot(full, 3, 2) != nullptr || kc_slot(full, 3, 2) != nullptr) return 2;
+    ++over_cap;  // dispatch 3's header, refused
+    if (kc_slot(full, 1, 2) == nullptr || full.size() != 2) return 3;
     std::string why;
-    if (kc_write_window(argv[1], window, symbols, 551, &why)) return 0;
+    if (kc_write_window(argv[1], window, symbols, 551, over_cap, &why)) return 0;
     std::fprintf(stderr, "%s\n", why.c_str());
     return 1;
 }
@@ -138,7 +147,7 @@ def test_a_window_is_written_in_rocprofv3_s_columns(driver, tmp_path):
         "",
     )  # unknown, not 0
     assert (tmp_path / "kc_window_summary.txt").read_text() == (
-        "dispatches 2\nwithout_header 1\nwithout_symbol 1\n"
+        "dispatches 2\nwithout_header 1\nwithout_symbol 1\nover_cap 1\n"
     )
     fields, counts = rows(tmp_path / "kc_counter_collection.csv")
     assert fields == COUNTS

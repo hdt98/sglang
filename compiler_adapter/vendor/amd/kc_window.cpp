@@ -1,19 +1,23 @@
-// A rocprofiler-sdk tool that counts kernels only in windows the compiler opens
-// and closes (sonle5/nexus-compiler#643 G36). The engine loads it at its boot
-// (ROCP_TOOL_LIBRARIES): no attach to a running engine, which hung one in G36
-// trial v7, and nothing written at exit.
+// A rocprofiler-sdk tool that counts kernels only in windows the compiler
+// opens and closes (sonle5/nexus-compiler#643 G36). The engine loads it at its
+// boot (ROCP_TOOL_LIBRARIES): no attach to a running engine, which hung one in
+// G36 trial v7, and nothing written at exit.
 //
-//   KC_WINDOW_COUNTERS   the counters to collect, space-separated; each agent
-//   counts those it has kc_window_start()    starts counting: 0, or < 0
-//   (KC_NOT_READY: no counters, or no SDK) kc_window_stop(dir)  stops counting,
-//   waits out the records of dispatches counted before the
-//                        stop (flushing, without syncing a queue, at most
-//                        KC_SETTLE_MS), and writes the window under dir
-//                        (kc_window_csv.hpp): 0, or < 0
+// - KC_WINDOW_COUNTERS: the counters to collect, space-separated; each agent
+//   counts those it has.
+// - KC_WINDOW_MAX_DISPATCHES: the dispatches a window keeps (50000). A
+//   dispatch past it is dropped and counted (kc_window_summary.txt), so a
+//   window's output stays bounded.
+// - kc_window_start(): starts counting. 0, or < 0 (KC_NOT_READY: no
+//   counters, or no SDK).
+// - kc_window_stop(dir): stops counting, waits out the records of dispatches
+//   counted before the stop (flushing, without syncing a queue, at most
+//   KC_SETTLE_MS), and writes the window under dir (kc_window_csv.hpp). 0, or
+//   < 0.
 //
 // The compiler adapter's route calls the two functions in each rank's own
-// process (attach.py's calls); its vendor file names this library, its
-// functions and its counters.
+// process (attach.py's calls). Its vendor file names this library, its
+// functions and its counters, and its boot env alone loads it.
 #include "kc_window_csv.hpp"
 
 #include <rocprofiler-sdk/registration.h>
@@ -43,8 +47,11 @@ std::unordered_map<uint64_t, rocprofiler_counter_config_id_t>
 std::unordered_map<uint64_t, std::string> counter_names; // by counter
 std::unordered_map<uint64_t, uint32_t> agent_nodes;      // agent -> KFD node
 std::set<std::string> wanted;
-uint64_t records =
-    0; // the records the buffer delivered: the stop waits until they settle
+// the records the buffer delivered: the stop waits until they settle
+uint64_t records = 0;
+// KC_WINDOW_MAX_DISPATCHES, and the dispatches the open window dropped past it
+size_t cap = 50000;
+uint64_t over_cap = 0;
 rocprofiler_context_id_t kernels_context{}, window_context{};
 rocprofiler_buffer_id_t buffer{};
 bool ready = false;
@@ -105,7 +112,12 @@ void on_records(rocprofiler_context_id_t, rocprofiler_buffer_id_t,
           static_cast<rocprofiler_dispatch_counting_service_record_t *>(
               header->payload);
       const rocprofiler_kernel_dispatch_info_t &info = record->dispatch_info;
-      KcDispatch &d = dispatches[info.dispatch_id];
+      KcDispatch *slot = kc_slot(dispatches, info.dispatch_id, cap);
+      if (slot == nullptr) { // the window is full: one dispatch dropped
+        ++over_cap;
+        continue;
+      }
+      KcDispatch &d = *slot;
       d.has_header = true;
       d.dispatch_id = info.dispatch_id;
       d.kernel_id = info.kernel_id;
@@ -128,9 +140,10 @@ void on_records(rocprofiler_context_id_t, rocprofiler_buffer_id_t,
       if (!ok(rocprofiler_query_record_counter_id(record->id, &counter)))
         continue;
       auto name = counter_names.find(counter.handle);
-      if (name != counter_names.end())
-        dispatches[record->dispatch_id].counters[name->second] +=
-            record->counter_value;
+      if (name == counter_names.end())
+        continue;
+      if (KcDispatch *d = kc_slot(dispatches, record->dispatch_id, cap))
+        d->counters[name->second] += record->counter_value;
     }
   }
 }
@@ -168,6 +181,9 @@ int initialize(rocprofiler_client_finalize_t, void *) {
                                : "");
   for (std::string name; names >> name;)
     wanted.insert(name);
+  if (const char *text = std::getenv("KC_WINDOW_MAX_DISPATCHES"))
+    if (long value = std::atol(text); value > 0)
+      cap = size_t(value);
   rocprofiler_query_available_agents(ROCPROFILER_AGENT_INFO_VERSION_0,
                                      note_agents,
                                      sizeof(rocprofiler_agent_v0_t), nullptr);
@@ -200,6 +216,7 @@ KC_API int kc_window_start() {
   {
     std::lock_guard<std::mutex> guard(lock);
     dispatches.clear();
+    over_cap = 0;
   }
   return ok(rocprofiler_start_context(window_context)) ? 0 : KC_SDK_FAILED;
 }
@@ -225,13 +242,16 @@ KC_API int kc_window_stop(const char *dir) {
   }
   std::map<uint64_t, KcDispatch> window;
   std::unordered_map<uint64_t, KcSymbol> names;
+  uint64_t dropped = 0;
   {
     std::lock_guard<std::mutex> guard(lock);
     window.swap(dispatches);
     names = symbols;
+    dropped = over_cap;
+    over_cap = 0;
   }
   return kc_write_window(dir ? dir : ".", window, names, uint64_t(getpid()),
-                         nullptr)
+                         dropped, nullptr)
              ? 0
              : KC_WRITE_FAILED;
 }

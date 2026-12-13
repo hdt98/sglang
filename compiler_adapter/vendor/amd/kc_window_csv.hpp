@@ -4,8 +4,9 @@
 // writes it). A reader of rocprofv3's CSV output reads these unchanged. A
 // kernel whose symbol is unknown has its registers left empty (unknown, not 0),
 // and a dispatch whose header record never came (no time, no launch shape) is
-// left out and counted in kc_window_summary.txt. No profiler here:
-// kc_window.cpp fills the records from its SDK.
+// left out and counted in kc_window_summary.txt, as are the dispatches a full
+// window dropped (kc_slot). No profiler here: kc_window.cpp fills the records
+// from its SDK.
 #pragma once
 
 #include <cstdint>
@@ -30,6 +31,20 @@ struct KcDispatch {
   bool has_header = false;                // its time and launch shape came
 };
 
+// The window's record of dispatch `id`, made if the window holds fewer than
+// `cap` dispatches, or null once it is full: a window's output stays bounded,
+// and a dispatch past the cap loses its header and its counters alike. Its
+// caller counts the dispatches it dropped, once each, at their header.
+inline KcDispatch *kc_slot(std::map<uint64_t, KcDispatch> &window, uint64_t id,
+                           size_t cap) {
+  auto found = window.find(id);
+  if (found != window.end())
+    return &found->second;
+  if (window.size() >= cap)
+    return nullptr;
+  return &window[id];
+}
+
 inline std::string kc_quote(const std::string &text) {
   std::string out = "\"";
   for (char c : text)
@@ -50,7 +65,7 @@ inline bool
 kc_write_window(const std::string &dir,
                 const std::map<uint64_t, KcDispatch> &dispatches,
                 const std::unordered_map<uint64_t, KcSymbol> &symbols,
-                uint64_t pid, std::string *why) {
+                uint64_t pid, uint64_t over_cap, std::string *why) {
   std::ofstream trace(dir + "/kc_kernel_trace.csv"),
       counts(dir + "/kc_counter_collection.csv"),
       summary(dir + "/kc_window_summary.txt");
@@ -113,7 +128,8 @@ kc_write_window(const std::string &dir,
              << kc_value(value) << "," << d.start << "," << d.end << "\n";
   }
   summary << "dispatches " << written << "\nwithout_header " << headless
-          << "\nwithout_symbol " << unnamed << "\n";
+          << "\nwithout_symbol " << unnamed << "\nover_cap " << over_cap
+          << "\n";
   trace.flush();
   counts.flush();
   summary.flush();
