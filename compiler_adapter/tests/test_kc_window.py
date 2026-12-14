@@ -170,16 +170,17 @@ def test_a_window_it_can_t_write_says_why(driver, tmp_path):
 
 
 def test_the_tool_exports_its_api_and_names_no_counter():
-    """The compiler's vendor file names the counters (KC_WINDOW_COUNTERS) and the route the
-    functions: the tool defines those functions and the SDK's entry, and names no counter."""
+    """The compiler's vendor file names the functions and each window's counters, which the
+    route passes to kc_window_start: the tool defines those functions and the SDK's entry, reads
+    no counter from its env, and names no counter."""
     source = (VENDOR / "kc_window.cpp").read_text()
     for export in (
-        r"KC_API\s+int\s+kc_window_start\(\s*\)",
+        r"KC_API\s+int\s+kc_window_start\(\s*const\s+char\s*\*\s*counters\s*\)",
         r"KC_API\s+int\s+kc_window_stop\(\s*const\s+char\s*\*\s*dir\s*\)",
         r"KC_API\s+rocprofiler_tool_configure_result_t\s*\*\s*rocprofiler_configure\(",
     ):
         assert re.search(export, source), export
-    assert 'std::getenv("KC_WINDOW_COUNTERS")' in source
+    assert "KC_WINDOW_COUNTERS" not in source
     assert not re.search(
         r"\b(MfmaUtil|VALUBusy|FETCH_SIZE|GRBM_GUI_ACTIVE|SQ_[A-Z_]+)\b", source
     )

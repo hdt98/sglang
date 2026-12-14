@@ -3,13 +3,12 @@
 // boot (ROCP_TOOL_LIBRARIES): no attach to a running engine, which hung one in
 // G36 trial v7, and nothing written at exit.
 //
-// - KC_WINDOW_COUNTERS: the counters to collect, space-separated; each agent
-//   counts those it has.
 // - KC_WINDOW_MAX_DISPATCHES: the dispatches a window keeps (50000). A
 //   dispatch past it is dropped and counted (kc_window_summary.txt), so a
 //   window's output stays bounded.
-// - kc_window_start(): starts counting. 0, or < 0 (KC_NOT_READY: no
-//   counters, or no SDK).
+// - kc_window_start(counters): starts counting the window's counters,
+//   space-separated (each agent counts those it has), so each rank's call
+//   can name its own set. 0, or < 0 (KC_NOT_READY: no counters, or no SDK).
 // - kc_window_stop(dir): stops counting, waits out the records of dispatches
 //   counted before the stop (flushing, without syncing a queue, at most
 //   KC_SETTLE_MS), and writes the window under dir (kc_window_csv.hpp). 0, or
@@ -42,11 +41,13 @@ constexpr int KC_SETTLE_MS = 5000, KC_SETTLE_POLL_MS = 100;
 std::mutex lock; // guards everything below once the tool is initialized
 std::unordered_map<uint64_t, KcSymbol> symbols;
 std::map<uint64_t, KcDispatch> dispatches; // the open window's
-std::unordered_map<uint64_t, rocprofiler_counter_config_id_t>
-    configs;                                             // by agent
+// by agent and counter set, made once each
+std::map<std::pair<uint64_t, std::string>, rocprofiler_counter_config_id_t>
+    configs;
 std::unordered_map<uint64_t, std::string> counter_names; // by counter
 std::unordered_map<uint64_t, uint32_t> agent_nodes;      // agent -> KFD node
-std::set<std::string> wanted;
+std::string window_set;       // the open window's counters, as its start named
+std::set<std::string> wanted; // the same, one name each
 // the records the buffer delivered: the stop waits until they settle
 uint64_t records = 0;
 // KC_WINDOW_MAX_DISPATCHES, and the dispatches the open window dropped past it
@@ -76,14 +77,15 @@ rocprofiler_status_t pick(rocprofiler_agent_id_t,
   return ROCPROFILER_STATUS_SUCCESS;
 }
 
-// Each dispatch in an open window: its agent's counter config, made once per
-// agent.
+// Each dispatch in an open window: its agent's config for the window's set,
+// made once per agent and set.
 void on_dispatch(rocprofiler_dispatch_counting_service_data_t data,
                  rocprofiler_counter_config_id_t *config,
                  rocprofiler_user_data_t *, void *) {
   std::lock_guard<std::mutex> guard(lock);
   rocprofiler_agent_id_t agent = data.dispatch_info.agent_id;
-  auto found = configs.find(agent.handle);
+  auto key = std::make_pair(agent.handle, window_set);
+  auto found = configs.find(key);
   if (found == configs.end()) {
     std::vector<rocprofiler_counter_id_t> ids;
     rocprofiler_iterate_agent_supported_counters(agent, pick, &ids);
@@ -91,7 +93,7 @@ void on_dispatch(rocprofiler_dispatch_counting_service_data_t data,
     if (ids.empty() || !ok(rocprofiler_create_counter_config(
                            agent, ids.data(), ids.size(), &made)))
       made.handle = 0;
-    found = configs.emplace(agent.handle, made).first;
+    found = configs.emplace(key, made).first;
   }
   if (found->second.handle != 0)
     *config = found->second;
@@ -176,11 +178,6 @@ rocprofiler_status_t note_agents(rocprofiler_agent_version_t,
 }
 
 int initialize(rocprofiler_client_finalize_t, void *) {
-  std::istringstream names(std::getenv("KC_WINDOW_COUNTERS")
-                               ? std::getenv("KC_WINDOW_COUNTERS")
-                               : "");
-  for (std::string name; names >> name;)
-    wanted.insert(name);
   if (const char *text = std::getenv("KC_WINDOW_MAX_DISPATCHES"))
     if (long value = std::atol(text); value > 0)
       cap = size_t(value);
@@ -193,8 +190,6 @@ int initialize(rocprofiler_client_finalize_t, void *) {
           on_code_object, nullptr)) ||
       !ok(rocprofiler_start_context(kernels_context)))
     return -1;
-  if (wanted.empty())
-    return 0; // nothing to count: every window answers KC_NOT_READY
   if (!ok(rocprofiler_create_context(&window_context)) ||
       !ok(rocprofiler_create_buffer(window_context, 16u << 20, 8u << 20,
                                     ROCPROFILER_BUFFER_POLICY_LOSSLESS,
@@ -210,11 +205,19 @@ void finalize(void *) {
 } // nothing at exit: every window was written at its stop
 } // namespace
 
-KC_API int kc_window_start() {
-  if (!ready)
+KC_API int kc_window_start(const char *counters) {
+  std::istringstream names(counters ? counters : "");
+  std::set<std::string> asked;
+  for (std::string name; names >> name;)
+    asked.insert(name);
+  if (!ready || asked.empty())
     return KC_NOT_READY;
   {
     std::lock_guard<std::mutex> guard(lock);
+    wanted = asked;
+    window_set.clear();
+    for (const std::string &name : asked)
+      window_set += name + " ";
     dispatches.clear();
     over_cap = 0;
   }
