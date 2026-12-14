@@ -1,34 +1,40 @@
-// A rocprofiler-sdk tool that counts kernels only in windows the compiler
-// opens and closes (sonle5/nexus-compiler#643 G36). The engine loads it at its
-// boot (ROCP_TOOL_LIBRARIES): no attach to a running engine, which hung one in
-// G36 trial v7, and nothing written at exit.
+// A rocprofiler-sdk tool that samples kernels' program counters only in
+// windows the compiler opens and closes (sonle5/nexus-compiler#643 G36). The
+// engine loads it at its boot (ROCP_TOOL_LIBRARIES): no attach to a running
+// engine, which hung one in G36 trial v7, and nothing written at exit.
 //
-// - KC_WINDOW_MAX_DISPATCHES: the dispatches a window keeps (50000). A
-//   dispatch past it is dropped and counted (kc_window_summary.txt), so a
-//   window's output stays bounded.
-// - kc_window_start(counters): starts counting the window's counters,
-//   space-separated (each agent counts those it has), so each rank's call
-//   can name its own set. 0, or < 0 (KC_NOT_READY: no counters, or no SDK).
-// - kc_window_stop(dir): stops counting, waits out the records of dispatches
-//   counted before the stop (flushing, without syncing a queue, at most
-//   KC_SETTLE_MS), and writes the window under dir (kc_window_csv.hpp). 0, or
-//   < 0.
+// Stochastic PC sampling, not dispatch counting: the SDK's dispatch counting
+// serializes every kernel the process dispatches while its context runs, and
+// a forward whose kernels depend on one another running at once then never
+// completes (G36 trial v12: a rank hung mid-window). Sampling reads the waves
+// as they run, with nothing serialized; each sample is attributed to its
+// kernel through the dispatch the window saw it start.
 //
-// The compiler adapter's route calls the two functions in each rank's own
-// process (attach.py's calls). Its vendor file names this library, its
-// functions and its counters, and its boot env alone loads it.
+// - KC_PCS_INTERVAL: the sampling interval in cycles (default 1048576 = 2^20).
+//   A power of two, and never finer than 2^20: on MI350X 2^16 doubled the
+//   sampled program's time with 11x the samples (G36's probes of 2026-12-15).
+//   Another value leaves the tool unready, and every window says so.
+// - KC_WINDOW_MAX_DISPATCHES: the dispatches a window maps to their kernels
+//   (50000); a sample of a dispatch past it is counted as unattributed.
+// - kc_window_start(): starts sampling the window. 0, or < 0 (KC_NOT_READY:
+//   no sampling configured, or no SDK).
+// - kc_window_stop(dir): stops sampling, waits out the samples taken before
+//   the stop (flushing, at most KC_SETTLE_MS), and writes the window under dir
+//   (kc_window_csv.hpp). 0, or < 0.
+//
+// Each rank process configures every GPU agent at its boot with the same
+// configuration: the SDK lets processes share an agent that way, and each
+// receives only its own kernels' samples. The compiler adapter's route calls
+// the two functions in each rank's own process (attach.py's calls). Its vendor
+// file names this library and its functions, and its boot env alone loads it.
 #include "kc_window_csv.hpp"
 
 #include <rocprofiler-sdk/registration.h>
 #include <rocprofiler-sdk/rocprofiler.h>
 
-#include <unistd.h>
-
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
-#include <set>
-#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -39,64 +45,35 @@ constexpr int KC_NOT_READY = -1, KC_SDK_FAILED = -2, KC_WRITE_FAILED = -3;
 constexpr int KC_SETTLE_MS = 5000, KC_SETTLE_POLL_MS = 100;
 
 std::mutex lock; // guards everything below once the tool is initialized
-std::unordered_map<uint64_t, KcSymbol> symbols;
-std::map<uint64_t, KcDispatch> dispatches; // the open window's
-// by agent and counter set, made once each
-std::map<std::pair<uint64_t, std::string>, rocprofiler_counter_config_id_t>
-    configs;
-std::unordered_map<uint64_t, std::string> counter_names; // by counter
-std::unordered_map<uint64_t, uint32_t> agent_nodes;      // agent -> KFD node
-std::string window_set;       // the open window's counters, as its start named
-std::set<std::string> wanted; // the same, one name each
-// the records the buffer delivered: the stop waits until they settle
-uint64_t records = 0;
-// KC_WINDOW_MAX_DISPATCHES, and the dispatches the open window dropped past it
+std::unordered_map<uint64_t, KcSymbol> symbols;    // by kernel id
+std::unordered_map<uint64_t, uint64_t> dispatches; // the open window's
+std::map<uint64_t, KcKernelSamples> kernels;       // the open window's
+KcWindowCounts counts;                             // the open window's
+uint64_t records = 0; // samples delivered: the stop waits until they settle
 size_t cap = 50000;
-uint64_t over_cap = 0;
+uint64_t interval = KC_FINEST_INTERVAL;
 rocprofiler_context_id_t kernels_context{}, window_context{};
 rocprofiler_buffer_id_t buffer{};
+std::vector<rocprofiler_agent_id_t> gpus;
 bool ready = false;
 
 bool ok(rocprofiler_status_t status) {
   return status == ROCPROFILER_STATUS_SUCCESS;
 }
 
-rocprofiler_status_t pick(rocprofiler_agent_id_t,
-                          rocprofiler_counter_id_t *counters, size_t count,
-                          void *data) {
-  auto *ids = static_cast<std::vector<rocprofiler_counter_id_t> *>(data);
-  for (size_t i = 0; i < count; ++i) {
-    rocprofiler_counter_info_v0_t info{};
-    if (ok(rocprofiler_query_counter_info(
-            counters[i], ROCPROFILER_COUNTER_INFO_VERSION_0, &info)) &&
-        info.name && wanted.count(info.name)) {
-      ids->push_back(counters[i]);
-      counter_names[counters[i].handle] = info.name;
-    }
-  }
-  return ROCPROFILER_STATUS_SUCCESS;
-}
-
-// Each dispatch in an open window: its agent's config for the window's set,
-// made once per agent and set.
-void on_dispatch(rocprofiler_dispatch_counting_service_data_t data,
-                 rocprofiler_counter_config_id_t *config,
+// The window's dispatches as they are enqueued: each one's kernel.
+void on_dispatch(rocprofiler_callback_tracing_record_t record,
                  rocprofiler_user_data_t *, void *) {
+  if (record.kind != ROCPROFILER_CALLBACK_TRACING_KERNEL_DISPATCH ||
+      record.operation != ROCPROFILER_KERNEL_DISPATCH_ENQUEUE)
+    return;
+  auto *data =
+      static_cast<rocprofiler_callback_tracing_kernel_dispatch_data_t *>(
+          record.payload);
   std::lock_guard<std::mutex> guard(lock);
-  rocprofiler_agent_id_t agent = data.dispatch_info.agent_id;
-  auto key = std::make_pair(agent.handle, window_set);
-  auto found = configs.find(key);
-  if (found == configs.end()) {
-    std::vector<rocprofiler_counter_id_t> ids;
-    rocprofiler_iterate_agent_supported_counters(agent, pick, &ids);
-    rocprofiler_counter_config_id_t made{};
-    if (ids.empty() || !ok(rocprofiler_create_counter_config(
-                           agent, ids.data(), ids.size(), &made)))
-      made.handle = 0;
-    found = configs.emplace(key, made).first;
-  }
-  if (found->second.handle != 0)
-    *config = found->second;
+  if (!kc_note_dispatch(dispatches, data->dispatch_info.dispatch_id,
+                        data->dispatch_info.kernel_id, cap))
+    ++counts.over_cap;
 }
 
 void on_records(rocprofiler_context_id_t, rocprofiler_buffer_id_t,
@@ -105,47 +82,39 @@ void on_records(rocprofiler_context_id_t, rocprofiler_buffer_id_t,
   std::lock_guard<std::mutex> guard(lock);
   for (size_t i = 0; i < count; ++i) {
     rocprofiler_record_header_t *header = headers[i];
-    if (header->category != ROCPROFILER_BUFFER_CATEGORY_COUNTERS)
+    if (header->category != ROCPROFILER_BUFFER_CATEGORY_PC_SAMPLING)
       continue;
     ++records;
-    if (header->kind ==
-        ROCPROFILER_COUNTER_RECORD_PROFILE_COUNTING_DISPATCH_HEADER) {
-      auto *record =
-          static_cast<rocprofiler_dispatch_counting_service_record_t *>(
-              header->payload);
-      const rocprofiler_kernel_dispatch_info_t &info = record->dispatch_info;
-      KcDispatch *slot = kc_slot(dispatches, info.dispatch_id, cap);
-      if (slot == nullptr) { // the window is full: one dispatch dropped
-        ++over_cap;
-        continue;
-      }
-      KcDispatch &d = *slot;
-      d.has_header = true;
-      d.dispatch_id = info.dispatch_id;
-      d.kernel_id = info.kernel_id;
-      d.correlation_id = record->correlation_id.internal;
-      d.queue_id = info.queue_id.handle;
-      d.start = record->start_timestamp;
-      d.end = record->end_timestamp;
-      auto node = agent_nodes.find(info.agent_id.handle);
-      d.agent_node = node != agent_nodes.end() ? node->second : 0;
-      d.lds = info.group_segment_size;
-      d.scratch = info.private_segment_size;
-      d.grid[0] = info.grid_size.x, d.grid[1] = info.grid_size.y,
-      d.grid[2] = info.grid_size.z;
-      d.block[0] = info.workgroup_size.x, d.block[1] = info.workgroup_size.y,
-      d.block[2] = info.workgroup_size.z;
-    } else if (header->kind == ROCPROFILER_COUNTER_RECORD_VALUE) {
-      auto *record =
-          static_cast<rocprofiler_counter_record_t *>(header->payload);
-      rocprofiler_counter_id_t counter{};
-      if (!ok(rocprofiler_query_record_counter_id(record->id, &counter)))
-        continue;
-      auto name = counter_names.find(counter.handle);
-      if (name == counter_names.end())
-        continue;
-      if (KcDispatch *d = kc_slot(dispatches, record->dispatch_id, cap))
-        d->counters[name->second] += record->counter_value;
+    if (header->kind == ROCPROFILER_PC_SAMPLING_RECORD_INVALID_SAMPLE) {
+      ++counts.invalid;
+      continue;
+    }
+    if (header->kind != ROCPROFILER_PC_SAMPLING_RECORD_STOCHASTIC_V0_SAMPLE)
+      continue;
+    auto *sample =
+        static_cast<rocprofiler_pc_sampling_record_stochastic_v0_t *>(
+            header->payload);
+    ++counts.samples;
+    auto found = dispatches.find(sample->dispatch_id);
+    if (found == dispatches.end()) {
+      ++counts.unattributed;
+      continue;
+    }
+    KcKernelSamples &kernel = kernels[found->second];
+    ++kernel.samples;
+    if (sample->wave_issued) {
+      ++kernel.issued;
+      const char *type = rocprofiler_get_pc_sampling_instruction_type_name(
+          static_cast<rocprofiler_pc_sampling_instruction_type_t>(
+              sample->inst_type));
+      ++kernel.types[type ? type : "unknown"];
+    } else {
+      const char *reason =
+          rocprofiler_get_pc_sampling_instruction_not_issued_reason_name(
+              static_cast<
+                  rocprofiler_pc_sampling_instruction_not_issued_reason_t>(
+                  sample->snapshot.reason_not_issued));
+      ++kernel.reasons[reason ? reason : "unknown"];
     }
   }
 }
@@ -168,35 +137,92 @@ void on_code_object(rocprofiler_callback_tracing_record_t record,
                data->arch_vgpr_count, data->accum_vgpr_count, data->sgpr_count};
 }
 
-rocprofiler_status_t note_agents(rocprofiler_agent_version_t,
-                                 const void **agents, size_t count, void *) {
+rocprofiler_status_t note_gpus(rocprofiler_agent_version_t, const void **agents,
+                               size_t count, void *) {
   for (size_t i = 0; i < count; ++i) {
     auto *agent = static_cast<const rocprofiler_agent_v0_t *>(agents[i]);
-    agent_nodes[agent->id.handle] = agent->node_id;
+    if (agent->type == ROCPROFILER_AGENT_TYPE_GPU)
+      gpus.push_back(agent->id);
   }
   return ROCPROFILER_STATUS_SUCCESS;
+}
+
+// Whether the agent offers stochastic sampling in cycles at `interval` now.
+rocprofiler_status_t
+offers(const rocprofiler_pc_sampling_configuration_t *configs, size_t count,
+       void *data) {
+  for (size_t i = 0; i < count; ++i)
+    if (configs[i].method == ROCPROFILER_PC_SAMPLING_METHOD_STOCHASTIC &&
+        configs[i].unit == ROCPROFILER_PC_SAMPLING_UNIT_CYCLES &&
+        configs[i].min_interval <= interval &&
+        interval <= configs[i].max_interval)
+      *static_cast<bool *>(data) = true;
+  return ROCPROFILER_STATUS_SUCCESS;
+}
+
+// Stochastic sampling on `agent`, asked again once if another process
+// configured the agent first (the SDK then offers only its configuration,
+// which is this one when every rank asks for the same).
+bool sample_on(rocprofiler_agent_id_t agent) {
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    bool offered = false;
+    if (!ok(rocprofiler_query_pc_sampling_agent_configurations(agent, offers,
+                                                               &offered)) ||
+        !offered)
+      return false;
+    rocprofiler_status_t status = rocprofiler_configure_pc_sampling_service(
+        window_context, agent, ROCPROFILER_PC_SAMPLING_METHOD_STOCHASTIC,
+        ROCPROFILER_PC_SAMPLING_UNIT_CYCLES, interval, buffer, 0);
+    if (ok(status))
+      return true;
+    if (status != ROCPROFILER_STATUS_ERROR_NOT_AVAILABLE)
+      return false;
+  }
+  return false;
 }
 
 int initialize(rocprofiler_client_finalize_t, void *) {
   if (const char *text = std::getenv("KC_WINDOW_MAX_DISPATCHES"))
     if (long value = std::atol(text); value > 0)
       cap = size_t(value);
+  if (const char *text = std::getenv("KC_PCS_INTERVAL"))
+    interval = std::strtoull(text, nullptr, 10);
+  counts.interval = interval;
+  if (!kc_interval_ok(interval)) {
+    std::fprintf(stderr,
+                 "kc_window: KC_PCS_INTERVAL %llu is not a power of two of at "
+                 "least %llu cycles; no window samples\n",
+                 (unsigned long long)interval,
+                 (unsigned long long)KC_FINEST_INTERVAL);
+    return 0; // loaded, never ready: every window reads not ready
+  }
   rocprofiler_query_available_agents(ROCPROFILER_AGENT_INFO_VERSION_0,
-                                     note_agents,
-                                     sizeof(rocprofiler_agent_v0_t), nullptr);
+                                     note_gpus, sizeof(rocprofiler_agent_v0_t),
+                                     nullptr);
   if (!ok(rocprofiler_create_context(&kernels_context)) ||
       !ok(rocprofiler_configure_callback_tracing_service(
           kernels_context, ROCPROFILER_CALLBACK_TRACING_CODE_OBJECT, nullptr, 0,
           on_code_object, nullptr)) ||
       !ok(rocprofiler_start_context(kernels_context)))
     return -1;
+  // DISCARD: a full buffer drops samples rather than block the runtime
   if (!ok(rocprofiler_create_context(&window_context)) ||
-      !ok(rocprofiler_create_buffer(window_context, 16u << 20, 8u << 20,
-                                    ROCPROFILER_BUFFER_POLICY_LOSSLESS,
+      !ok(rocprofiler_create_buffer(window_context, 64u << 20, 32u << 20,
+                                    ROCPROFILER_BUFFER_POLICY_DISCARD,
                                     on_records, nullptr, &buffer)) ||
-      !ok(rocprofiler_configure_buffer_dispatch_counting_service(
-          window_context, buffer, on_dispatch, nullptr)))
+      !ok(rocprofiler_configure_callback_tracing_service(
+          window_context, ROCPROFILER_CALLBACK_TRACING_KERNEL_DISPATCH, nullptr,
+          0, on_dispatch, nullptr)))
     return -1;
+  size_t sampled = 0;
+  for (rocprofiler_agent_id_t agent : gpus)
+    sampled += sample_on(agent) ? 1 : 0;
+  if (sampled == 0) {
+    std::fprintf(stderr, "kc_window: no GPU agent offers stochastic PC "
+                         "sampling in cycles at this interval; no window "
+                         "samples\n");
+    return 0;
+  }
   ready = true; // the window context stays stopped until kc_window_start
   return 0;
 }
@@ -205,21 +231,15 @@ void finalize(void *) {
 } // nothing at exit: every window was written at its stop
 } // namespace
 
-KC_API int kc_window_start(const char *counters) {
-  std::istringstream names(counters ? counters : "");
-  std::set<std::string> asked;
-  for (std::string name; names >> name;)
-    asked.insert(name);
-  if (!ready || asked.empty())
+KC_API int kc_window_start() {
+  if (!ready)
     return KC_NOT_READY;
   {
     std::lock_guard<std::mutex> guard(lock);
-    wanted = asked;
-    window_set.clear();
-    for (const std::string &name : asked)
-      window_set += name + " ";
     dispatches.clear();
-    over_cap = 0;
+    kernels.clear();
+    counts = KcWindowCounts{};
+    counts.interval = interval;
   }
   return ok(rocprofiler_start_context(window_context)) ? 0 : KC_SDK_FAILED;
 }
@@ -243,18 +263,18 @@ KC_API int kc_window_stop(const char *dir) {
     seen = now_seen;
     std::this_thread::sleep_for(std::chrono::milliseconds(KC_SETTLE_POLL_MS));
   }
-  std::map<uint64_t, KcDispatch> window;
+  std::map<uint64_t, KcKernelSamples> window;
   std::unordered_map<uint64_t, KcSymbol> names;
-  uint64_t dropped = 0;
+  KcWindowCounts seen;
   {
     std::lock_guard<std::mutex> guard(lock);
-    window.swap(dispatches);
+    window.swap(kernels);
     names = symbols;
-    dropped = over_cap;
-    over_cap = 0;
+    seen = counts;
+    seen.dispatches = dispatches.size();
+    dispatches.clear();
   }
-  return kc_write_window(dir ? dir : ".", window, names, uint64_t(getpid()),
-                         dropped, nullptr)
+  return kc_write_samples(dir ? dir : ".", window, names, seen, nullptr)
              ? 0
              : KC_WRITE_FAILED;
 }

@@ -1,13 +1,17 @@
-# The kernel-counter window tool (AMD)
+# The kernel window tool (AMD)
 
-A rocprofiler-sdk tool that counts kernels only in windows the compiler opens and closes (sonle5/nexus-compiler#643 G36). The engine loads it at its boot through `ROCP_TOOL_LIBRARIES`, so nothing ever attaches to a running engine: G36 trial v7 showed an attach can hang one. Only that env loads it: an image built with it but booted without it never maps it.
+A rocprofiler-sdk tool that samples kernels' program counters only in windows the compiler opens and closes (sonle5/nexus-compiler#643 G36). The engine loads it at its boot through `ROCP_TOOL_LIBRARIES`, so nothing ever attaches to a running engine: G36 trial v7 showed an attach can hang one. Only that env loads it: an image built with it but booted without it never maps it.
 
-- **`KC_WINDOW_MAX_DISPATCHES`:** the dispatches a window keeps (50,000, about 90 MB of CSV with six counters). A dispatch past it is dropped, its header and its counters alike, and counted in `kc_window_summary.txt` (`over_cap`), so a window's output stays bounded.
-- **`kc_window_start(counters)`:** starts counting the window's counters, space-separated. Each agent counts those it has, and each rank's call can name its own set. Returns 0, or < 0: -1 when no counters are named or the SDK never initialized the tool, -2 when the SDK refused.
-- **`kc_window_stop(dir)`:** stops counting, then flushes until no new record arrives, at most 5 s, without syncing a queue. It then writes the window under `dir`:
-  - `kc_kernel_trace.csv`;
-  - `kc_counter_collection.csv`.
-  Both use rocprofv3's own columns, each counter summed over its instances (`kc_window_csv.hpp`). Returns 0, or < 0 (-3 when the write failed).
-- **Always on:** the tool records each kernel's name and registers at its code object's load, so a window names kernels loaded before it opened. It writes nothing at exit.
+**It samples; it doesn't count dispatches.** The SDK's dispatch counting serializes every kernel the process dispatches while its context runs, and an engine whose kernels depend on one another running at once hung mid-window (G36 trial v12). Stochastic PC sampling reads the waves as they run and serializes nothing. Host-trap is never used: it wedged an SR-IOV VF in ROCm/rocm-systems#13505.
+
+- **`KC_PCS_INTERVAL`:** the sampling interval in cycles, default 1048576 (2^20). It must be a power of two and never finer than 2^20. On MI350X, 2^20 cost a matmul loop 7%, and 2^16 doubled its time with 11x the samples (G36's probes of 2026-12-15). Any other value leaves the tool unready, and every window then reads not ready.
+- **`KC_WINDOW_MAX_DISPATCHES`:** how many dispatches a window maps to their kernels (50,000). A sample of a dispatch past the cap counts as unattributed, so a window's memory stays bounded.
+- **`kc_window_start()`:** starts sampling the window. It returns 0, or < 0: -1 when sampling never configured, -2 when the SDK refused.
+- **`kc_window_stop(dir)`:** stops sampling, then flushes until no new sample arrives, for at most 5 s. It then writes the window under `dir` (`kc_window_csv.hpp`). It returns 0, or -3 when the write failed. The files:
+  - `kc_pc_kernels.csv`: one row per kernel, with its samples, how many issued an instruction, and its registers;
+  - `kc_pc_reasons.csv`: one row per kernel and reason, either a sampled instruction's type or why a sampled wave issued none;
+  - `kc_window_summary.txt`: the window's samples, unattributed, invalid, dispatches, over-cap and interval.
+- **Always on:** the tool records each kernel's name and registers when its code object loads, so a window names kernels loaded before it opened. It writes nothing at exit.
+- **Every rank configures every GPU the same way** when it boots. The SDK lets processes share a GPU on one configuration, and each process gets only its own kernels' samples.
 
 The compiler adapter's attach route calls the two functions in each rank's own process (`attach.py`, a request's `calls`). The Containerfile builds the tool against the SDK the engine's torch loads (core), with that tree as its RPATH.

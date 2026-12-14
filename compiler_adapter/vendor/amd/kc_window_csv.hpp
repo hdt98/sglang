@@ -1,12 +1,12 @@
-// One counting window's records, written in rocprofv3's own CSV columns: a
-// kernel trace (one row per dispatch) and a counter collection (one row per
-// dispatch and counter, the counter summed over its instances, as rocprofv3
-// writes it). A reader of rocprofv3's CSV output reads these unchanged. A
-// kernel whose symbol is unknown has its registers left empty (unknown, not 0),
-// and a dispatch whose header record never came (no time, no launch shape) is
-// left out and counted in kc_window_summary.txt, as are the dispatches a full
-// window dropped (kc_slot). No profiler here: kc_window.cpp fills the records
-// from its SDK.
+// One sampling window's records (sonle5/nexus-compiler#643 G36): each
+// kernel's program-counter samples, written as kc_pc_kernels.csv (one row per
+// kernel: its samples, how many issued an instruction, its registers) and
+// kc_pc_reasons.csv (one row per kernel and reason: a sampled wave's
+// instruction type, or why it issued none), with kc_window_summary.txt. A
+// kernel whose symbol is unknown is named by its kernel id, its registers left
+// empty (unknown, not 0); a sample whose dispatch the window never saw is
+// counted as unattributed, never guessed. No profiler here: kc_window.cpp
+// fills the records from its SDK.
 #pragma once
 
 #include <cstdint>
@@ -22,27 +22,35 @@ struct KcSymbol {
   bool known = true;
 };
 
-struct KcDispatch {
-  uint64_t dispatch_id = 0, kernel_id = 0, correlation_id = 0, queue_id = 0;
-  uint64_t start = 0, end = 0;
-  uint32_t agent_node = 0, lds = 0, scratch = 0;
-  uint32_t grid[3] = {0, 0, 0}, block[3] = {0, 0, 0};
-  std::map<std::string, double> counters; // each summed over its instances
-  bool has_header = false;                // its time and launch shape came
+struct KcKernelSamples {
+  uint64_t samples = 0, issued = 0;
+  std::map<std::string, uint64_t> types;   // each sampled instruction's type
+  std::map<std::string, uint64_t> reasons; // why a sampled wave issued none
 };
 
-// The window's record of dispatch `id`, made if the window holds fewer than
-// `cap` dispatches, or null once it is full: a window's output stays bounded,
-// and a dispatch past the cap loses its header and its counters alike. Its
-// caller counts the dispatches it dropped, once each, at their header.
-inline KcDispatch *kc_slot(std::map<uint64_t, KcDispatch> &window, uint64_t id,
-                           size_t cap) {
-  auto found = window.find(id);
-  if (found != window.end())
-    return &found->second;
-  if (window.size() >= cap)
-    return nullptr;
-  return &window[id];
+// What one window saw apart from its kernels.
+struct KcWindowCounts {
+  uint64_t samples = 0, unattributed = 0, invalid = 0, dispatches = 0,
+           over_cap = 0, interval = 0;
+};
+
+// The window's record of the dispatch `id`'s kernel, kept if the window holds
+// fewer than `cap` dispatches: a window's memory stays bounded, and a sample
+// of a dispatch past the cap is unattributed.
+inline bool kc_note_dispatch(std::unordered_map<uint64_t, uint64_t> &dispatches,
+                             uint64_t id, uint64_t kernel, size_t cap) {
+  if (dispatches.count(id) == 0 && dispatches.size() >= cap)
+    return false;
+  dispatches[id] = kernel;
+  return true;
+}
+
+// A sampling interval the tool runs: a power of two of at least 2^20 cycles.
+// On MI350X 2^20 cost a matmul loop 7% and 2^16 doubled its time with 11x the
+// samples (G36's probes of 2026-12-15), so the finest is the cheap one.
+constexpr uint64_t KC_FINEST_INTERVAL = 1ull << 20;
+inline bool kc_interval_ok(uint64_t interval) {
+  return interval >= KC_FINEST_INTERVAL && (interval & (interval - 1)) == 0;
 }
 
 inline std::string kc_quote(const std::string &text) {
@@ -52,88 +60,54 @@ inline std::string kc_quote(const std::string &text) {
   return out + "\"";
 }
 
-inline std::string kc_value(double value) {
-  char text[64];
-  std::snprintf(text, sizeof(text), "%.6f", value);
-  return text;
-}
-
-// Writes <dir>/kc_kernel_trace.csv and <dir>/kc_counter_collection.csv; false,
-// with why, when it can't. A dispatch whose kernel has no symbol is named by
-// its kernel id.
+// Writes the window under `dir`; false, with why, when it can't.
 inline bool
-kc_write_window(const std::string &dir,
-                const std::map<uint64_t, KcDispatch> &dispatches,
-                const std::unordered_map<uint64_t, KcSymbol> &symbols,
-                uint64_t pid, uint64_t over_cap, std::string *why) {
-  std::ofstream trace(dir + "/kc_kernel_trace.csv"),
-      counts(dir + "/kc_counter_collection.csv"),
+kc_write_samples(const std::string &dir,
+                 const std::map<uint64_t, KcKernelSamples> &kernels,
+                 const std::unordered_map<uint64_t, KcSymbol> &symbols,
+                 const KcWindowCounts &counts, std::string *why) {
+  std::ofstream table(dir + "/kc_pc_kernels.csv"),
+      reasons(dir + "/kc_pc_reasons.csv"),
       summary(dir + "/kc_window_summary.txt");
-  if (!trace || !counts || !summary) {
+  if (!table || !reasons || !summary) {
     if (why)
       *why = "can't write under " + dir;
     return false;
   }
-  trace
-      << "\"Kind\",\"Agent_Id\",\"Queue_Id\",\"Stream_Id\",\"Thread_Id\","
-         "\"Dispatch_Id\","
-         "\"Kernel_Id\",\"Kernel_Name\",\"Correlation_Id\",\"Start_Timestamp\","
-         "\"End_Timestamp\",\"LDS_Block_Size\",\"Scratch_Size\",\"VGPR_Count\","
-         "\"Accum_VGPR_Count\",\"SGPR_Count\",\"Workgroup_Size_X\",\"Workgroup_"
-         "Size_Y\","
-         "\"Workgroup_Size_Z\",\"Grid_Size_X\",\"Grid_Size_Y\",\"Grid_Size_"
-         "Z\"\n";
-  counts << "\"Correlation_Id\",\"Dispatch_Id\",\"Agent_Id\",\"Queue_Id\","
-            "\"Process_Id\","
-            "\"Thread_Id\",\"Grid_Size\",\"Kernel_Id\",\"Kernel_Name\","
-            "\"Workgroup_Size\","
-            "\"LDS_Block_Size\",\"Scratch_Size\",\"VGPR_Count\",\"Accum_VGPR_"
-            "Count\","
-            "\"SGPR_Count\",\"Counter_Name\",\"Counter_Value\",\"Start_"
-            "Timestamp\","
-            "\"End_Timestamp\"\n";
-  uint64_t written = 0, headless = 0, unnamed = 0;
-  for (const auto &[id, d] : dispatches) {
-    if (!d.has_header) {
-      ++headless;
-      continue;
-    }
-    ++written;
-    auto found = symbols.find(d.kernel_id);
+  table << "\"Kernel_Id\",\"Kernel_Name\",\"Samples\",\"Issued\","
+           "\"VGPR_Count\",\"Accum_VGPR_Count\",\"SGPR_Count\"\n";
+  reasons << "\"Kernel_Id\",\"Kernel_Name\",\"Kind\",\"Name\",\"Samples\"\n";
+  uint64_t unnamed = 0;
+  for (const auto &[id, kernel] : kernels) {
+    auto found = symbols.find(id);
     KcSymbol symbol = found != symbols.end() ? found->second : KcSymbol{};
     if (found == symbols.end())
       symbol.known = false, ++unnamed;
     if (symbol.name.empty())
-      symbol.name = "kernel " + std::to_string(d.kernel_id);
-    std::string agent = kc_quote("Agent " + std::to_string(d.agent_node));
+      symbol.name = "kernel " + std::to_string(id);
     std::string registers = symbol.known ? std::to_string(symbol.vgpr) + "," +
                                                std::to_string(symbol.agpr) +
                                                "," + std::to_string(symbol.sgpr)
                                          : std::string(",,");
-    std::string resources = std::to_string(d.lds) + "," +
-                            std::to_string(d.scratch) + "," + registers;
-    trace << kc_quote("KERNEL_DISPATCH") << "," << agent << "," << d.queue_id
-          << ",0," << pid << "," << d.dispatch_id << "," << d.kernel_id << ","
-          << kc_quote(symbol.name) << "," << d.correlation_id << "," << d.start
-          << "," << d.end << "," << resources << "," << d.block[0] << ","
-          << d.block[1] << "," << d.block[2] << "," << d.grid[0] << ","
-          << d.grid[1] << "," << d.grid[2] << "\n";
-    uint64_t grid = uint64_t(d.grid[0]) * d.grid[1] * d.grid[2];
-    uint64_t block = uint64_t(d.block[0]) * d.block[1] * d.block[2];
-    for (const auto &[name, value] : d.counters)
-      counts << d.correlation_id << "," << d.dispatch_id << "," << agent << ","
-             << d.queue_id << "," << pid << "," << pid << "," << grid << ","
-             << d.kernel_id << "," << kc_quote(symbol.name) << "," << block
-             << "," << resources << "," << kc_quote(name) << ","
-             << kc_value(value) << "," << d.start << "," << d.end << "\n";
+    std::string name = kc_quote(symbol.name);
+    table << id << "," << name << "," << kernel.samples << "," << kernel.issued
+          << "," << registers << "\n";
+    for (const auto &[type, n] : kernel.types)
+      reasons << id << "," << name << ",\"instruction\"," << kc_quote(type)
+              << "," << n << "\n";
+    for (const auto &[reason, n] : kernel.reasons)
+      reasons << id << "," << name << ",\"not_issued\"," << kc_quote(reason)
+              << "," << n << "\n";
   }
-  summary << "dispatches " << written << "\nwithout_header " << headless
-          << "\nwithout_symbol " << unnamed << "\nover_cap " << over_cap
-          << "\n";
-  trace.flush();
-  counts.flush();
+  summary << "samples " << counts.samples << "\nunattributed "
+          << counts.unattributed << "\ninvalid " << counts.invalid
+          << "\nkernels " << kernels.size() << "\nwithout_symbol " << unnamed
+          << "\ndispatches " << counts.dispatches << "\nover_cap "
+          << counts.over_cap << "\ninterval " << counts.interval << "\n";
+  table.flush();
+  reasons.flush();
   summary.flush();
-  if (!trace || !counts || !summary) {
+  if (!table || !reasons || !summary) {
     if (why)
       *why = "a write under " + dir + " failed";
     return false;
