@@ -163,23 +163,26 @@ offers(const rocprofiler_pc_sampling_configuration_t *configs, size_t count,
 
 // Stochastic sampling on `agent`, asked again once if another process
 // configured the agent first (the SDK then offers only its configuration,
-// which is this one when every rank asks for the same).
-bool sample_on(rocprofiler_agent_id_t agent) {
+// which is this one when every rank asks for the same). Returns the SDK's
+// answer: success, or why not (ERROR_NOT_IMPLEMENTED when the SDK's PC
+// sampling beta is not enabled in the process's env, G36 probe 2).
+rocprofiler_status_t sample_on(rocprofiler_agent_id_t agent) {
+  rocprofiler_status_t status = ROCPROFILER_STATUS_ERROR;
   for (int attempt = 0; attempt < 2; ++attempt) {
     bool offered = false;
-    if (!ok(rocprofiler_query_pc_sampling_agent_configurations(agent, offers,
-                                                               &offered)) ||
-        !offered)
-      return false;
-    rocprofiler_status_t status = rocprofiler_configure_pc_sampling_service(
+    status = rocprofiler_query_pc_sampling_agent_configurations(agent, offers,
+                                                                &offered);
+    if (!ok(status))
+      return status;
+    if (!offered)
+      return ROCPROFILER_STATUS_ERROR_NOT_AVAILABLE;
+    status = rocprofiler_configure_pc_sampling_service(
         window_context, agent, ROCPROFILER_PC_SAMPLING_METHOD_STOCHASTIC,
         ROCPROFILER_PC_SAMPLING_UNIT_CYCLES, interval, buffer, 0);
-    if (ok(status))
-      return true;
     if (status != ROCPROFILER_STATUS_ERROR_NOT_AVAILABLE)
-      return false;
+      return status;
   }
-  return false;
+  return status;
 }
 
 int initialize(rocprofiler_client_finalize_t, void *) {
@@ -216,12 +219,20 @@ int initialize(rocprofiler_client_finalize_t, void *) {
           0, on_dispatch, nullptr)))
     return -1;
   size_t sampled = 0;
-  for (rocprofiler_agent_id_t agent : gpus)
-    sampled += sample_on(agent) ? 1 : 0;
+  rocprofiler_status_t why = ROCPROFILER_STATUS_ERROR_NOT_AVAILABLE;
+  for (rocprofiler_agent_id_t agent : gpus) {
+    rocprofiler_status_t status = sample_on(agent);
+    if (ok(status))
+      ++sampled;
+    else
+      why = status;
+  }
   if (sampled == 0) {
-    std::fprintf(stderr, "kc_window: no GPU agent offers stochastic PC "
-                         "sampling in cycles at this interval; no window "
-                         "samples\n");
+    const char *name = rocprofiler_get_status_name(why);
+    std::fprintf(stderr,
+                 "kc_window: no GPU agent takes stochastic PC sampling in "
+                 "cycles at %llu (%s); no window samples\n",
+                 (unsigned long long)interval, name ? name : "unknown");
     return 0;
   }
   ready = true; // the window context stays stopped until kc_window_start

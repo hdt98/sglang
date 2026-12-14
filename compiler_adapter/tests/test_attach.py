@@ -694,6 +694,46 @@ def test_a_call_runs_in_the_rank_s_own_process_and_records_what_it_returned(
     assert (out / "rank-0").is_dir() and not answer["success"]
 
 
+def test_a_call_s_negative_int_is_recorded_negative(tmp_path):
+    """A tool's call returns a C int, its failures negative (the window
+    tool's -1 not ready): G36 probe 2 read -1 as 4294967295 when the call
+    was read as a long long. Rank 0 calls atoi("-1"), rank 1 atoi("-3")."""
+    control, out = tmp_path / "control", tmp_path / "out"
+    for rank in (0, 1):
+        attach.start_attach_poller(control, rank, poll_seconds=0.02)
+    answer, status = serve(
+        control,
+        2,
+        calls_body(call("atoi", "-1"), call("atoi", "-3"), output_dir=str(out)),
+    )
+    by_rank = {record["rank"]: record for record in answer["ranks"]}
+    assert (by_rank[0]["returncode"], by_rank[1]["returncode"]) == (-1, -3)
+    assert not answer["success"]
+
+
+def test_a_call_is_read_as_a_c_int(tmp_path, monkeypatch):
+    """Whatever the platform leaves in a register's upper half (macOS read
+    the long long sign-extended, the engine's Linux zero-extended), a call
+    is declared to return a C int."""
+    declared = []
+    real = attach.ctypes.CDLL
+
+    class Library:
+        def __init__(self, *args, **kwargs):
+            self.library = real(*args, **kwargs)
+
+        def __getattr__(self, name):
+            function = getattr(self.library, name)
+            declared.append(function)
+            return function
+
+    monkeypatch.setattr(attach.ctypes, "CDLL", Library)
+    control = tmp_path / "control"
+    attach.start_attach_poller(control, 0, poll_seconds=0.02)
+    serve(control, 1, calls_body(call("atoi", "-1"), output_dir=str(tmp_path / "out")))
+    assert declared and all(function.restype is ctypes.c_int for function in declared)
+
+
 def test_a_call_never_loads_a_library(tmp_path, monkeypatch):
     """A call reaches only a library its process already loaded
     (RTLD_NOLOAD): one it has not loaded is the call's error, and nothing

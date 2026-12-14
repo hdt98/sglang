@@ -248,7 +248,9 @@ def run_call(
                 f"this process has not loaded {call['library']}: {error}"
             ) from None
         function = getattr(library, call["function"])
-        function.restype = ctypes.c_longlong
+        # the call's int (a tool's 0 or negative code): read as a C int, so
+        # -1 is -1, never 4294967295 (G36 probe 2)
+        function.restype = ctypes.c_int
         function.argtypes = [
             ctypes.c_char_p if isinstance(arg, str) else ctypes.c_longlong
             for arg in args
