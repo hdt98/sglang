@@ -32,9 +32,12 @@ int main(int, char** argv) {
     if (!kc_note_dispatch(dispatches, 7, 42, 2) || !kc_note_dispatch(dispatches, 8, 99, 2)) return 2;
     if (kc_note_dispatch(dispatches, 9, 42, 2)) return 3;
     if (!kc_note_dispatch(dispatches, 7, 42, 2)) return 4;  // one it holds is never refused
-    // the interval the tool runs: a power of two, never finer than 2^20
-    if (!kc_interval_ok(1048576) || !kc_interval_ok(1ull << 24)) return 5;
-    if (kc_interval_ok(65536) || kc_interval_ok(1048575) || kc_interval_ok(3ull << 20)) return 6;
+    // the interval the tool runs: a power of two, never finer than 2^16
+    if (!kc_interval_ok(1048576) || !kc_interval_ok(65536) || !kc_interval_ok(1ull << 24)) return 5;
+    if (kc_interval_ok(32768) || kc_interval_ok(1048575) || kc_interval_ok(3ull << 20)) return 6;
+    // the stop's wait grows with the samples it has seen, within the route's call
+    if (kc_settle_ms(0) != 5000 || kc_settle_ms(1350000) != 6350) return 7;
+    if (kc_settle_ms(1ull << 40) != 25000) return 8;
     std::map<uint64_t, KcKernelSamples> kernels;
     KcKernelSamples &a = kernels[42];
     a.samples = 10, a.issued = 6;
@@ -143,6 +146,8 @@ def test_the_tool_samples_and_never_counts_dispatches():
     assert "HOST_TRAP" not in code
     assert not re.search(r"counting_service|counter_config|create_counter", code)
     assert "kc_interval_ok(interval)" in code and "KC_PCS_INTERVAL" in code
+    # its stop waits as long as its samples need (G36's probe at 2^16 wrote 27M of them)
+    assert "kc_settle_ms(sampled)" in code
     assert not re.search(
         r"\b(MfmaUtil|VALUBusy|FETCH_SIZE|GRBM_GUI_ACTIVE|SQ_[A-Z_]+)\b", code
     )

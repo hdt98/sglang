@@ -45,12 +45,21 @@ inline bool kc_note_dispatch(std::unordered_map<uint64_t, uint64_t> &dispatches,
   return true;
 }
 
-// A sampling interval the tool runs: a power of two of at least 2^20 cycles.
-// On MI350X 2^20 cost a matmul loop 7% and 2^16 doubled its time with 11x the
-// samples (G36's probes of 2026-12-15), so the finest is the cheap one.
-constexpr uint64_t KC_FINEST_INTERVAL = 1ull << 20;
+// A sampling interval the tool runs: a power of two of at least 2^16 cycles.
+// On MI350X 2^20 cost a matmul loop 7% (2.4M samples a minute) and 2^16
+// 2.06x (27M), and both ran to the end (G36's probes of 2026-12-15); the
+// vendor file picks one, finer is untested.
+constexpr uint64_t KC_FINEST_INTERVAL = 1ull << 16;
 inline bool kc_interval_ok(uint64_t interval) {
   return interval >= KC_FINEST_INTERVAL && (interval & (interval - 1)) == 0;
+}
+
+// How long a window's stop waits for its samples to settle: 5 s, and 1 ms
+// more per 1000 samples it has seen (a finer interval delivers more), at most
+// 25 s so the stop answers within the route's 30 s call.
+inline int kc_settle_ms(uint64_t samples) {
+  uint64_t wait = 5000 + samples / 1000;
+  return int(wait < 25000 ? wait : 25000);
 }
 
 inline std::string kc_quote(const std::string &text) {

@@ -10,17 +10,18 @@
 // as they run, with nothing serialized; each sample is attributed to its
 // kernel through the dispatch the window saw it start.
 //
-// - KC_PCS_INTERVAL: the sampling interval in cycles (default 1048576 = 2^20).
-//   A power of two, and never finer than 2^20: on MI350X 2^16 doubled the
-//   sampled program's time with 11x the samples (G36's probes of 2026-12-15).
+// - KC_PCS_INTERVAL: the sampling interval in cycles (default 1048576 = 2^20),
+//   the vendor file's: a power of two of at least 2^16 (kc_interval_ok).
 //   Another value leaves the tool unready, and every window says so.
 // - KC_WINDOW_MAX_DISPATCHES: the dispatches a window maps to their kernels
 //   (50000); a sample of a dispatch past it is counted as unattributed.
 // - kc_window_start(): starts sampling the window. 0, or < 0 (KC_NOT_READY:
 //   no sampling configured, or no SDK).
 // - kc_window_stop(dir): stops sampling, waits out the samples taken before
-//   the stop (flushing, at most KC_SETTLE_MS), and writes the window under dir
-//   (kc_window_csv.hpp). 0, or < 0.
+//   the stop (flushing, for as long as kc_settle_ms gives its samples), and
+//   writes the window under dir (kc_window_csv.hpp): per kernel, folded as the
+//   samples arrived, so the write is small and the rank keeps serving. 0, or
+//   < 0.
 //
 // Each rank process configures every GPU agent at its boot with the same
 // configuration: the SDK lets processes share an agent that way, and each
@@ -42,7 +43,7 @@
 
 namespace {
 constexpr int KC_NOT_READY = -1, KC_SDK_FAILED = -2, KC_WRITE_FAILED = -3;
-constexpr int KC_SETTLE_MS = 5000, KC_SETTLE_POLL_MS = 100;
+constexpr int KC_SETTLE_POLL_MS = 100;
 
 std::mutex lock; // guards everything below once the tool is initialized
 std::unordered_map<uint64_t, KcSymbol> symbols;    // by kernel id
@@ -51,7 +52,7 @@ std::map<uint64_t, KcKernelSamples> kernels;       // the open window's
 KcWindowCounts counts;                             // the open window's
 uint64_t records = 0; // samples delivered: the stop waits until they settle
 size_t cap = 50000;
-uint64_t interval = KC_FINEST_INTERVAL;
+uint64_t interval = 1ull << 20;
 rocprofiler_context_id_t kernels_context{}, window_context{};
 rocprofiler_buffer_id_t buffer{};
 std::vector<rocprofiler_agent_id_t> gpus;
@@ -249,8 +250,13 @@ KC_API int kc_window_stop(const char *dir) {
     return KC_NOT_READY;
   if (!ok(rocprofiler_stop_context(window_context)))
     return KC_SDK_FAILED;
+  uint64_t sampled;
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    sampled = counts.samples;
+  }
   auto deadline = std::chrono::steady_clock::now() +
-                  std::chrono::milliseconds(KC_SETTLE_MS);
+                  std::chrono::milliseconds(kc_settle_ms(sampled));
   for (uint64_t seen = UINT64_MAX;;) {
     rocprofiler_flush_buffer(buffer);
     uint64_t now_seen;
