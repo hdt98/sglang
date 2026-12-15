@@ -8,7 +8,7 @@ body:
     value: |
       An allow-listed person opens this issue and assigns it to the agent account; the assignment starts the session.
       The session's inputs come from this issue alone. The fixed parts read the **Launch command**, **Traffic**, **Hardware**,
-      **GPUs**, **GPU-hour budget**, optional **Token budget**, optional **Cluster**, optional **Engine commit** and optional **Lock** fields when the session starts;
+      **GPUs**, **GPU-hour budget**, optional **Concurrency**, optional **Token budget**, optional **Cluster**, optional **Engine commit** and optional **Lock** fields when the session starts;
       the agent never writes them. The session runs on the named Cluster,
       else on the first connected cluster that serves the Hardware chip. A missing or invalid value fails the session start with a
       message naming the field; edit the issue and retry. Turn 0 takes the session's lock (the supplied one, else it builds one)
@@ -33,6 +33,15 @@ body:
       sha256: <64 hex>
   validations:
     required: true
+
+- type: input
+  id: concurrency
+  attributes:
+    label: Concurrency
+    description: Optional. A whole number above 0, how many requests the Traffic is replayed at at once (InferenceX's CONC). Empty, the session takes the published InferenceX variant's when the Launch command is one; a launch that is none of them needs this, else the session start fails, naming this field.
+    placeholder: "64"
+  validations:
+    required: false
 
 - type: input
   id: hardware

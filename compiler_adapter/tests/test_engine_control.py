@@ -2066,6 +2066,16 @@ def test_a_bystander_watchdog_waits_out_another_workers_reload(tmp_path):
     assert fired[-1] == "stopped"
 
 
+def test_a_lock_probe_never_creates_the_lock(tmp_path):
+    # Only a reload creates the lock; the watchdog's probe only reads its
+    # state, so opening it for writing must not add O_CREAT
+    # (sonle5/nexus-compiler#705).
+    lock_path = tmp_path / "control" / "hot-reload.lock"
+    lock_path.parent.mkdir()
+    assert relay._file_lock_held(lock_path) is False
+    assert not lock_path.exists()
+
+
 def test_a_watchdog_survives_reloads_on_a_run_root_over_nfs(tmp_path):
     # On NFS an exclusive flock is a POSIX write lock: the kernel answers
     # EBADF for a descriptor not open for writing. The watchdog's probe
