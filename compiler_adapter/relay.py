@@ -266,7 +266,11 @@ def _file_lock_held(path: Path) -> bool:
     import fcntl
 
     try:
-        descriptor = os.open(path, os.O_RDONLY)
+        # Open for writing: on NFS, Linux emulates flock with POSIX locks,
+        # and an exclusive one on a read-only descriptor fails with EBADF,
+        # which killed every worker's watchdog at its first probe after the
+        # first reload created this file (sonle5/nexus-compiler#643 G36).
+        descriptor = os.open(path, os.O_RDWR)
     except FileNotFoundError:
         return False
     try:
