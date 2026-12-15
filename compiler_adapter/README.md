@@ -8,7 +8,8 @@ from that directory only.
 It holds two things:
 
 - **The adapter** (the Python package): hot reload of the forward, graph
-  recapture, restore, step records and each rank's CPU socket, loaded by
+  recapture, restore, step records, each rank's CPU socket and a bounded
+  profiler attach to each rank's own process (once per process), loaded by
   SGLang through the `sglang.srt.plugins` entry points. nexus-compiler
   reaches it only through the contract in its
   `nexus_compiler/engines/ADAPTER.md`; it has no say in how a session runs.
@@ -18,7 +19,10 @@ It holds two things:
   built). It starts from the published image and replaces only `python/`,
   `rust/`, `test/`, the Rust extensions and any dependency the recipe pins
   explicitly (none now); aiter, torch, triton, other dependencies and the
-  AOT kernels come from that base unchanged.
+  AOT kernels come from that base unchanged. It also gives the base's
+  runtime ROCm tree the two library names rocprofiler-register opens for an
+  attached profiler, the attach tool with its library's name, and a fixed
+  path, `/opt/rocm-sdk-core`, so the attach loads no second ROCm tree.
 
 ## Changing the recipe
 

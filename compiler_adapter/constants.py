@@ -55,6 +55,30 @@ SWAP_PAUSE_MODE = "in_place"
 ROUTE = "/compiler/hot_reload"
 
 
+# sonle5/nexus-compiler#643 G36 (attach.py): an external profiler attached
+# to the engine's own rank processes for a bounded time, while it decodes.
+ATTACH_ROUTE = "/compiler/attach_profiler"
+ATTACH_SCHEMA = "compiler.sglang_attach_profiler.v1"
+# The longest attach a request may ask for, and the time each rank gives
+# the tool beyond it to inject, detach and write its files before the rank
+# ends it.
+ATTACH_MAX_MS = 60_000
+ATTACH_GRACE_SECONDS = 120.0
+# How long a rank waits for a tool it ended to exit before it writes its
+# record anyway: no wait of the rank's is unbounded.
+ATTACH_KILL_WAIT_SECONDS = 10.0
+# How often each rank's poller reads the request file: a file read, never
+# a control RPC, so a decoding rank is never stopped to receive it.
+ATTACH_POLL_SECONDS = 1.0
+# A rank's record for a second attaching request to its process: one hung
+# both ranks of an engine in sonle5/nexus-compiler#643 G36 trial v6, so a
+# process is attached once and the rank runs nothing for the second.
+ATTACH_AGAIN_REFUSED = (
+    "refused: this process was attached once already, and a second attach "
+    "hung the engine (sonle5/nexus-compiler#643 G36 trial v6)"
+)
+
+
 HTTP_APP_PATH_ENV = "SGLANG_HTTP_SERVER_APP_PATH"
 
 
