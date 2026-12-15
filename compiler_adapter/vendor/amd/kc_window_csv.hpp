@@ -11,10 +11,30 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cxxabi.h>
 #include <fstream>
 #include <map>
 #include <string>
 #include <unordered_map>
+
+// A kernel's name as a kernel trace gives it: the SDK's symbol without its
+// descriptor suffix (".kd"), demangled where it is a mangled C++ name, else as
+// it is. The SDK's own code-object sample does the same; without it a window's
+// rows read "_ZN5aiter13allgather_vec...kd" where the trace reads "void
+// aiter::allgather_vec<std::bfloat16_t, 2>(...)" (#44 review, finding 1).
+inline std::string kc_kernel_name(const char *raw) {
+  std::string name = raw ? raw : "";
+  if (name.size() > 3 && name.compare(name.size() - 3, 3, ".kd") == 0)
+    name.resize(name.size() - 3);
+  int status = 0;
+  char *demangled =
+      abi::__cxa_demangle(name.c_str(), nullptr, nullptr, &status);
+  if (status == 0 && demangled)
+    name = demangled;
+  std::free(demangled);
+  return name;
+}
 
 struct KcSymbol {
   std::string name;

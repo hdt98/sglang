@@ -44,6 +44,16 @@ int main(int, char** argv) {
     if (kc_takes_sample(KcPhase::closed, true) || kc_takes_sample(KcPhase::closed, false)) return 11;
     if (!kc_takes_sample(KcPhase::open, true) || kc_takes_sample(KcPhase::open, false)) return 12;
     if (!kc_takes_sample(KcPhase::settling, true) || kc_takes_sample(KcPhase::settling, false)) return 13;
+    // a kernel is named as the trace names it: no ".kd", demangled (probe 6's row, trial v6's trace)
+    if (kc_kernel_name("_ZN5aiter13allgather_vecIDF16bLi2EEEvPNS_8RankDataENS_11RankSignalsEPNS_6SignalEPT_ii.kd") !=
+        "void aiter::allgather_vec<std::bfloat16_t, 2>(aiter::RankData*, aiter::RankSignals, aiter::Signal*, std::bfloat16_t*, int, int)")
+        return 23;
+    if (kc_kernel_name("mfma_moe1_silu_mul_afp8_wfp4_fp8_t32x128x256_pm1_fp8q_sort_async_gui_v2out_v33.kd") !=
+        "mfma_moe1_silu_mul_afp8_wfp4_fp8_t32x128x256_pm1_fp8q_sort_async_gui_v2out_v33")
+        return 24;
+    if (kc_kernel_name("Cijk_Alik_Bljk_MT256x112x64") != "Cijk_Alik_Bljk_MT256x112x64" || kc_kernel_name(nullptr) != "" ||
+        kc_kernel_name("x.kd.y") != "x.kd.y")
+        return 25;
     // a window's samples are its dispatch ids', first to last, past the cap too
     KcIdRange range;
     if (range.holds(0) || range.holds(UINT64_MAX)) return 20;
@@ -201,6 +211,15 @@ def test_the_tool_samples_and_never_counts_dispatches():
     stop = stop[: stop.index("KC_API", 1)]
     assert re.search(r"kc_close\(phase\)", stop)
     assert "rocprofiler_flush_buffer(buffer)" in stop and "kc_write_samples(" in stop
+    # a failed flush answers the SDK's failure, never a complete-looking window (#44 review, finding 3)
+    assert re.search(
+        r"flushed\s*=\s*ok\(rocprofiler_flush_buffer\(buffer\)\)\s*&&\s*flushed;", stop
+    )
+    assert re.search(
+        r"if \(!flushed\)\s*return KC_SDK_FAILED;\s*return kc_write_samples", stop
+    )
+    # each symbol is named as the trace names it (#44 review, finding 1)
+    assert "KcSymbol{kc_kernel_name(data->kernel_name)" in code
     assert re.search(r"phase\s*=\s*KcPhase::closed;", stop)
     # G36 probe 4: the SDK allocates a buffer's second half only for LOSSLESS, and a flush while
     # sampling runs (every close, now that sampling never stops) sent the next record to DISCARD's

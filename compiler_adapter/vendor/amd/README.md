@@ -13,7 +13,7 @@ A rocprofiler-sdk tool that samples kernels' program counters only in windows th
   - `kc_pc_kernels.csv`: one row per kernel, with its samples, how many issued an instruction, and its registers;
   - `kc_pc_reasons.csv`: one row per kernel and reason, either a sampled instruction's type or why a sampled wave issued none;
   - `kc_window_summary.txt`: the window's samples, unattributed, invalid, dispatches, over-cap and interval, then `window` (its number in the process) and `sampling_from_window` (the window whose start began the sampling, which has run since then and runs until the process exits).
-- **Always on:** the tool records each kernel's name and registers when its code object loads, so a window names kernels loaded before it opened. It writes nothing at exit.
+- **Always on:** the tool records each kernel's name and registers when its code object loads, so a window names kernels loaded before it opened. A name is the trace's form (`kc_kernel_name`): the SDK's `.kd` suffix dropped, a mangled C++ name demangled, as the SDK's own code-object sample does. It writes nothing at exit.
 - **Every rank configures every GPU the same way** when it boots. The SDK lets processes share a GPU on one configuration, and each process gets only its own kernels' samples.
 
 The compiler adapter's attach route calls the two functions in each rank's own process (`attach.py`, a request's `calls`). The Containerfile builds the tool against the SDK the engine's torch loads (core), with that tree as its RPATH.

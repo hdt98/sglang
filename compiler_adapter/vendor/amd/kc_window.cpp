@@ -146,8 +146,8 @@ void on_code_object(rocprofiler_callback_tracing_record_t record,
       record.payload);
   std::lock_guard<std::mutex> guard(lock);
   symbols[data->kernel_id] =
-      KcSymbol{data->kernel_name ? data->kernel_name : "",
-               data->arch_vgpr_count, data->accum_vgpr_count, data->sgpr_count};
+      KcSymbol{kc_kernel_name(data->kernel_name), data->arch_vgpr_count,
+               data->accum_vgpr_count, data->sgpr_count};
 }
 
 rocprofiler_status_t note_gpus(rocprofiler_agent_version_t, const void **agents,
@@ -304,8 +304,9 @@ KC_API int kc_window_stop(const char *dir) {
   }
   auto deadline = std::chrono::steady_clock::now() +
                   std::chrono::milliseconds(kc_settle_ms(sampled));
+  bool flushed = true; // a failed flush leaves the window's records partial
   for (uint64_t seen = UINT64_MAX;;) {
-    rocprofiler_flush_buffer(buffer);
+    flushed = ok(rocprofiler_flush_buffer(buffer)) && flushed;
     uint64_t now_seen;
     {
       std::lock_guard<std::mutex> guard(lock);
@@ -328,6 +329,8 @@ KC_API int kc_window_stop(const char *dir) {
     dispatches.clear();
     phase = KcPhase::closed;
   }
+  if (!flushed)
+    return KC_SDK_FAILED;
   return kc_write_samples(dir ? dir : ".", window, names, seen, nullptr)
              ? 0
              : KC_WRITE_FAILED;

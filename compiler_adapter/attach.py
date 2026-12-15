@@ -428,7 +428,8 @@ async def serve_attach(
     """Write one request and wait for every rank's record: 200 once each
     rank answered (each record holds its tool's exit), 504 naming the ranks
     still silent at the request's expiry, 409 while another attach runs,
-    400 for a request that is not a bounded attach to the rank."""
+    400 for a request that is neither a bounded attach to the rank nor
+    bounded calls into a library its process loaded."""
     try:
         parsed = parse_attach_request(body)
     except ValueError as error:
