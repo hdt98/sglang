@@ -47,18 +47,32 @@ inline bool kc_note_dispatch(std::unordered_map<uint64_t, uint64_t> &dispatches,
   return true;
 }
 
+// The dispatch ids a window enqueued, first to last, those past its cap
+// included. The SDK numbers a process's dispatches from one counter, so a
+// sample is the window's when its dispatch id falls in the range, whenever it
+// arrives: most arrive at the close's flush (G36 probe 5).
+struct KcIdRange {
+  uint64_t first = UINT64_MAX, last = 0;
+  void note(uint64_t id) {
+    first = id < first ? id : first;
+    last = id > last ? id : last;
+  }
+  bool holds(uint64_t id) const { return first <= id && id <= last; }
+};
+
 // Where the tool is between and in windows. The sampling context starts at
 // the first window and never stops: before ROCm/rocm-systems#10691 (not in
 // the image's ROCr) a stop then a start left ROCr's PC-sampling buffers out
 // of step, and the next flush spun forever (G36 probe 3: the second window's
-// start hung its rank). Between windows samples are dropped; a closing window
-// notes no new dispatch and still takes its own dispatches' late samples.
+// start hung its rank). An open window notes its dispatches; a settling one
+// (from its stop) notes none. Both take the samples of their range; a closed
+// window takes none.
 enum class KcPhase { closed, open, settling };
 inline bool kc_notes_dispatches(KcPhase phase) {
   return phase == KcPhase::open;
 }
-inline bool kc_takes_sample(KcPhase phase, bool attributed) {
-  return phase == KcPhase::open || (phase == KcPhase::settling && attributed);
+inline bool kc_takes_sample(KcPhase phase, bool in_window) {
+  return phase != KcPhase::closed && in_window;
 }
 constexpr int KC_NOT_CLOSED = -4, KC_NOT_OPEN = -5;
 // Opens a window: KC_NOT_CLOSED while one is open, else 1 when its start must

@@ -42,8 +42,14 @@ int main(int, char** argv) {
     if (kc_notes_dispatches(KcPhase::closed) || !kc_notes_dispatches(KcPhase::open)) return 9;
     if (kc_notes_dispatches(KcPhase::settling)) return 10;
     if (kc_takes_sample(KcPhase::closed, true) || kc_takes_sample(KcPhase::closed, false)) return 11;
-    if (!kc_takes_sample(KcPhase::open, true) || !kc_takes_sample(KcPhase::open, false)) return 12;
+    if (!kc_takes_sample(KcPhase::open, true) || kc_takes_sample(KcPhase::open, false)) return 12;
     if (!kc_takes_sample(KcPhase::settling, true) || kc_takes_sample(KcPhase::settling, false)) return 13;
+    // a window's samples are its dispatch ids', first to last, past the cap too
+    KcIdRange range;
+    if (range.holds(0) || range.holds(UINT64_MAX)) return 20;
+    range.note(12), range.note(10);
+    if (!range.holds(10) || !range.holds(11) || !range.holds(12)) return 21;
+    if (range.holds(9) || range.holds(13)) return 22;
     // the first window's start begins sampling; a window after a close never starts it again
     KcPhase phase = KcPhase::closed;
     if (kc_close(phase) != KC_NOT_OPEN || phase != KcPhase::closed) return 14;
@@ -179,6 +185,17 @@ def test_the_tool_samples_and_never_counts_dispatches():
     )
     assert re.search(r"if\s*\(start\s*==\s*1\)\s*\{\s*sampling\s*=\s*true;", code)
     assert "kc_notes_dispatches(phase)" in code and "kc_takes_sample(phase" in code
+    # G36 probe 5: most samples arrive at the close's flush; a window places them by its dispatch
+    # ids, those past the cap included (their samples count as unattributed, never vanish)
+    dispatch = code[code.index("void on_dispatch") : code.index("void on_records")]
+    assert re.search(
+        r"range\.note\(data->dispatch_info\.dispatch_id\);\s*if \(!kc_note_dispatch\(",
+        dispatch,
+    )
+    assert "kc_takes_sample(phase, range.holds(sample->dispatch_id))" in code
+    assert re.search(r"range\s*=\s*KcIdRange\{\};", code)
+    # probe 5's 3 s decode windows enqueued up to 76,248 dispatches per rank: the default cap holds them
+    assert int(re.search(r"size_t cap = (\d+);", code).group(1)) >= 76_248
     # a close stops new dispatches joining, flushes its samples, and writes the window
     stop = code[code.index("KC_API int kc_window_stop") :]
     stop = stop[: stop.index("KC_API", 1)]

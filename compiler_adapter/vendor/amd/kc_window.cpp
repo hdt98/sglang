@@ -14,7 +14,8 @@
 //   the vendor file's: a power of two of at least 2^16 (kc_interval_ok).
 //   Another value leaves the tool unready, and every window says so.
 // - KC_WINDOW_MAX_DISPATCHES: the dispatches a window maps to their kernels
-//   (50000); a sample of a dispatch past it is counted as unattributed.
+//   (200000; G36 probe 5's 3 s decode windows enqueued 72-76 thousand); a
+//   sample of a dispatch past it is counted as unattributed.
 // - kc_window_start(): opens a window; the first also starts sampling, which
 //   then runs until the process exits (KcPhase: a stop then a start hung a
 //   rank on the image's ROCr). 0, or < 0 (KC_NOT_READY: no sampling
@@ -50,12 +51,13 @@ constexpr int KC_SETTLE_POLL_MS = 100;
 std::mutex lock; // guards everything below once the tool is initialized
 std::unordered_map<uint64_t, KcSymbol> symbols;    // by kernel id
 std::unordered_map<uint64_t, uint64_t> dispatches; // the open window's
+KcIdRange range;                                   // the open window's
 std::map<uint64_t, KcKernelSamples> kernels;       // the open window's
 KcWindowCounts counts;                             // the open window's
 KcPhase phase = KcPhase::closed;
 bool sampling = false; // the window context started: it never stops
 uint64_t opened = 0, sampling_from = 0; // windows opened; the one that began it
-size_t cap = 50000;
+size_t cap = 200000;
 uint64_t interval = 1ull << 20;
 rocprofiler_context_id_t kernels_context{}, window_context{};
 rocprofiler_buffer_id_t buffer{};
@@ -78,6 +80,7 @@ void on_dispatch(rocprofiler_callback_tracing_record_t record,
   std::lock_guard<std::mutex> guard(lock);
   if (!kc_notes_dispatches(phase))
     return;
+  range.note(data->dispatch_info.dispatch_id);
   if (!kc_note_dispatch(dispatches, data->dispatch_info.dispatch_id,
                         data->dispatch_info.kernel_id, cap))
     ++counts.over_cap;
@@ -92,7 +95,8 @@ void on_records(rocprofiler_context_id_t, rocprofiler_buffer_id_t,
     if (header->category != ROCPROFILER_BUFFER_CATEGORY_PC_SAMPLING)
       continue;
     if (header->kind == ROCPROFILER_PC_SAMPLING_RECORD_INVALID_SAMPLE) {
-      if (kc_takes_sample(phase, false))
+      // no dispatch to place it by: counted while a window is open or settles
+      if (kc_takes_sample(phase, true))
         ++counts.invalid;
       continue;
     }
@@ -102,7 +106,7 @@ void on_records(rocprofiler_context_id_t, rocprofiler_buffer_id_t,
         static_cast<rocprofiler_pc_sampling_record_stochastic_v0_t *>(
             header->payload);
     auto found = dispatches.find(sample->dispatch_id);
-    if (!kc_takes_sample(phase, found != dispatches.end()))
+    if (!kc_takes_sample(phase, range.holds(sample->dispatch_id)))
       continue;
     ++counts.samples;
     if (found == dispatches.end()) {
@@ -266,6 +270,7 @@ KC_API int kc_window_start() {
     if (start < 0)
       return start;
     dispatches.clear();
+    range = KcIdRange{};
     kernels.clear();
     counts = KcWindowCounts{};
     counts.interval = interval;
