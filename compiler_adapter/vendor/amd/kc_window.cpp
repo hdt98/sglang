@@ -24,7 +24,9 @@
 //   (flushing, for as long as kc_settle_ms gives its samples), and writes the
 //   window under dir (kc_window_csv.hpp): per kernel, folded as the samples
 //   arrived, so the write is small and the rank keeps serving. 0, or < 0
-//   (KC_NOT_OPEN: no window is open).
+//   (KC_NOT_READY: no sampling configured; KC_SDK_FAILED: the SDK refused a
+//   flush, so the window closes and nothing is written; KC_WRITE_FAILED;
+//   KC_NOT_OPEN: no window is open).
 //
 // Each rank process configures every GPU agent at its boot with the same
 // configuration: the SDK lets processes share an agent that way, and each
