@@ -87,6 +87,7 @@ std::map<std::pair<uint64_t, uint64_t>, std::pair<uint64_t, double>>
 std::map<uint64_t, std::string> count_names; // counter id -> name
 std::chrono::steady_clock::time_point count_opened;
 uint64_t count_windows = 0;
+bool config_refused = false; // a GPU's counting context took no counter set
 
 bool ok(rocprofiler_status_t status) {
   return status == ROCPROFILER_STATUS_SUCCESS;
@@ -244,8 +245,8 @@ void on_count_config(rocprofiler_context_id_t context,
                      void *) {
   std::lock_guard<std::mutex> guard(lock);
   auto found = count_configs.find(agent.handle);
-  if (found != count_configs.end())
-    set_config(context, found->second);
+  if (found == count_configs.end() || !ok(set_config(context, found->second)))
+    config_refused = true; // the count fails: no window of zeros (#47 review)
 }
 
 struct KcWanted {
@@ -495,10 +496,11 @@ KC_API int kc_count_start(const char *names) {
     count_baseline.clear();
   }
   auto fail = [&](int code, size_t started) {
+    bool stopped = true;
     for (size_t k = 0; k < started; ++k)
-      rocprofiler_stop_context(count_contexts[on[k]]);
+      stopped = ok(rocprofiler_stop_context(count_contexts[on[k]])) && stopped;
     std::lock_guard<std::mutex> guard(lock);
-    counting = false;
+    counting = kc_still_counting(stopped);
     return code;
   };
   for (size_t i : on) {
@@ -515,11 +517,22 @@ KC_API int kc_count_start(const char *names) {
     count_configs[gpus[i].handle] = config;
     count_names.insert(found.found.begin(), found.found.end());
   }
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    config_refused = false;
+  }
   KcReading baseline;
-  for (size_t k = 0; k < on.size(); ++k)
-    if (!ok(rocprofiler_start_context(count_contexts[on[k]])) ||
+  for (size_t k = 0; k < on.size(); ++k) {
+    bool started = ok(rocprofiler_start_context(count_contexts[on[k]]));
+    bool configured;
+    {
+      std::lock_guard<std::mutex> guard(lock);
+      configured = !config_refused;
+    }
+    if (!started || !configured ||
         !read_counts(count_contexts[on[k]], baseline))
       return fail(KC_SDK_FAILED, k + 1);
+  }
   std::lock_guard<std::mutex> guard(lock);
   count_baseline = baseline;
   counting_on = on;
@@ -566,7 +579,7 @@ KC_API int kc_count_stop(const char *dir) {
       totals.emplace_back(name, by_counter[id]);
     window = count_windows;
     counting_on.clear();
-    counting = false;
+    counting = kc_still_counting(stopped);
   }
   if (!read || !stopped)
     return KC_SDK_FAILED;

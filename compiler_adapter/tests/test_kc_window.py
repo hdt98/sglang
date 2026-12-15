@@ -74,6 +74,8 @@ int main(int, char** argv) {
     if (kc_count_may_start(true, false) != KC_SAMPLING_RAN || kc_count_may_start(true, true) != KC_SAMPLING_RAN) return 27;
     if (kc_count_may_start(false, true) != KC_COUNTING) return 28;
     if (kc_window_may_start(true) != KC_COUNTING || kc_window_may_start(false) != 0) return 29;
+    // a count whose contexts did not all confirm their stop keeps the guard (#47 review)
+    if (kc_still_counting(true) || !kc_still_counting(false)) return 35;
     std::vector<std::string> names = kc_names("FETCH_SIZE, SQ_INSTS_VALU_MFMA_MOPS_F8,,GRBM_GUI_ACTIVE ");
     if (names != std::vector<std::string>{"FETCH_SIZE", "SQ_INSTS_VALU_MFMA_MOPS_F8", "GRBM_GUI_ACTIVE"}) return 30;
     if (!kc_names(nullptr).empty() || !kc_names(" , ").empty()) return 31;
@@ -209,7 +211,21 @@ def test_counting_never_runs_beside_sampling():
     )
     assert window.index("kc_window_may_start(counting)") < window.index("kc_open(")
     assert re.search(r"rocprofiler_stop_context\(count_contexts\[i\]\)", stop)
-    assert "counting = false;" in stop
+    # a stop, or a failed start, that a context did not confirm keeps the guard: no sampling
+    # window may open beside a context still counting (#47 review)
+    assert "counting = false;" not in start + stop
+    assert re.search(
+        r"stopped\s*=\s*ok\(rocprofiler_stop_context\(count_contexts\[i\]\)\)", stop
+    )
+    assert "counting = kc_still_counting(stopped);" in stop
+    assert "counting = kc_still_counting(stopped);" in start
+    # a counter set the SDK refuses fails the count, never a window of zeros (#47 review)
+    config = code[code.index("void on_count_config") : code.index("struct KcWanted")]
+    assert re.search(
+        r"!ok\(set_config\(context, found->second\)\)\)\s*config_refused = true;",
+        config,
+    )
+    assert re.search(r"if \(!started \|\| !configured \|\|", start)
     assert "used_gpus.load(" in start and "KC_NO_AGENT" in start
     assert re.search(
         r"if \(used & \(uint64_t\(1\) << i\)\)\s*on\.push_back\(i\);", start

@@ -207,6 +207,11 @@ constexpr int KC_SAMPLING_RAN = -6, KC_COUNTING = -7, KC_NO_COUNTER = -8,
 inline int kc_count_may_start(bool sampled, bool counting) {
   return sampled ? KC_SAMPLING_RAN : counting ? KC_COUNTING : 0;
 }
+// Whether the count still holds the guard after its contexts were asked to
+// stop: a context that did not confirm its stop may still be counting, so
+// the guard stays for the rest of the process (no sampling window, no count;
+// #47 review).
+inline bool kc_still_counting(bool all_stopped) { return !all_stopped; }
 inline int kc_window_may_start(bool counting) {
   return counting ? KC_COUNTING : 0;
 }

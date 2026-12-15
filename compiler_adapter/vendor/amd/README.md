@@ -27,7 +27,7 @@ A rocprofiler-sdk tool that samples kernels' program counters only in windows th
     - -5: no count is open;
     - -2: a read or stop failed, and nothing is written;
     - -3: the write failed.
-  - **Never beside sampling.** The SDK warns that counting beside PC sampling can hang the GPU. A count opens only before the process's first sampling window, and while a count is open, `kc_window_start` answers -7.
+  - **Never beside sampling.** The SDK warns that counting beside PC sampling can hang the GPU. A count opens only before the process's first sampling window, and while a count is open, `kc_window_start` answers -7. If a counting context doesn't confirm its stop, it may still be counting, so the guard stays for the rest of the process: no sampling window, no count. If the SDK refuses a GPU's counter set, the count fails (-2) rather than writing a window of zeros.
 - **Always on:** the tool records each kernel's name and registers when its code object loads, so a window names kernels loaded before it opened. A name is the trace's form (`kc_kernel_name`): the SDK's `.kd` suffix dropped, a mangled C++ name demangled, as the SDK's own code-object sample does. It writes nothing at exit.
 - **Every rank configures every GPU the same way** when it boots. The SDK lets processes share a GPU on one configuration, and each process gets only its own kernels' samples.
 
