@@ -9,6 +9,7 @@
 // fills the records from its SDK.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -229,12 +230,28 @@ inline std::vector<std::string> kc_names(const char *text) {
   return names;
 }
 
-// One counting window as kc_counts.csv (each counter's total over the window,
-// summed over its instances and the rank's GPUs, in the counter's own unit)
-// and kc_counts_summary.txt (its seconds, GPUs and number in the process).
+// A counter over a window, from each of its instances' change: their sum,
+// their largest, and how many. Counts of work (bytes, operations) add over
+// instances; a busy-cycle counter such as GRBM_GUI_ACTIVE runs once per die
+// and is read as its largest (the SDK's own formulas reduce it with max), so
+// the sum alone would multiply it by the dies (DC1: 8 on MI350X).
+struct KcCounted {
+  double sum = 0, max = 0;
+  size_t instances = 0;
+};
+inline void kc_fold(KcCounted &counted, double change) {
+  counted.sum += change;
+  counted.max = counted.instances ? std::max(counted.max, change) : change;
+  ++counted.instances;
+}
+
+// One counting window as kc_counts.csv (each counter's Value, the sum of its
+// instances' changes over the window and the rank's GPUs, in the counter's
+// own unit; Max, the largest instance's; Instances) and kc_counts_summary.txt
+// (its seconds, GPUs and number in the process).
 inline bool
 kc_write_counts(const std::string &dir,
-                const std::vector<std::pair<std::string, double>> &totals,
+                const std::vector<std::pair<std::string, KcCounted>> &totals,
                 double seconds, size_t gpus, uint64_t window,
                 std::string *why) {
   std::ofstream table(dir + "/kc_counts.csv"),
@@ -244,11 +261,13 @@ kc_write_counts(const std::string &dir,
       *why = "can't write under " + dir;
     return false;
   }
-  table << "\"Counter\",\"Value\"\n";
-  char value[64];
+  table << "\"Counter\",\"Value\",\"Max\",\"Instances\"\n";
+  char value[64], max[64];
   for (const auto &[name, total] : totals) {
-    std::snprintf(value, sizeof(value), "%.17g", total);
-    table << kc_quote(name) << "," << value << "\n";
+    std::snprintf(value, sizeof(value), "%.17g", total.sum);
+    std::snprintf(max, sizeof(max), "%.17g", total.max);
+    table << kc_quote(name) << "," << value << "," << max << ","
+          << total.instances << "\n";
   }
   std::snprintf(value, sizeof(value), "%.9f", seconds);
   summary << "seconds " << value << "\ngpus " << gpus << "\ncount_window "

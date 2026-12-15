@@ -81,8 +81,9 @@ std::vector<rocprofiler_context_id_t> count_contexts; // one per gpus[i]
 std::atomic<uint64_t> used_gpus{0}; // bit i: this process dispatched to gpus[i]
 std::unordered_map<uint64_t, rocprofiler_counter_config_id_t> count_configs;
 std::vector<size_t> counting_on; // the open count's gpus
-std::map<uint64_t, double>
-    count_baseline; // counter id -> its total at the open
+// (GPU, counter instance) -> (counter id, its value at the open)
+std::map<std::pair<uint64_t, uint64_t>, std::pair<uint64_t, double>>
+    count_baseline;
 std::map<uint64_t, std::string> count_names; // counter id -> name
 std::chrono::steady_clock::time_point count_opened;
 uint64_t count_windows = 0;
@@ -272,9 +273,11 @@ rocprofiler_status_t note_counters(rocprofiler_agent_id_t,
   return ROCPROFILER_STATUS_SUCCESS;
 }
 
-// Every counter's total over its instances, read now on `context`'s GPU.
-bool read_counts(rocprofiler_context_id_t context,
-                 std::map<uint64_t, double> &totals) {
+// Every counter instance's value, read now on `context`'s GPU, by (GPU,
+// instance), with its counter.
+using KcReading =
+    std::map<std::pair<uint64_t, uint64_t>, std::pair<uint64_t, double>>;
+bool read_counts(rocprofiler_context_id_t context, KcReading &values) {
   std::vector<rocprofiler_counter_record_t> records(4096);
   for (int attempt = 0; attempt < 4; ++attempt) {
     size_t count = records.size();
@@ -290,7 +293,8 @@ bool read_counts(rocprofiler_context_id_t context,
     for (size_t i = 0; i < count; ++i) {
       rocprofiler_counter_id_t id{};
       if (ok(rocprofiler_query_record_counter_id(records[i].id, &id)))
-        totals[id.handle] += records[i].counter_value;
+        values[{records[i].agent_id.handle, records[i].id}] = {
+            id.handle, records[i].counter_value};
     }
     return true;
   }
@@ -511,7 +515,7 @@ KC_API int kc_count_start(const char *names) {
     count_configs[gpus[i].handle] = config;
     count_names.insert(found.found.begin(), found.found.end());
   }
-  std::map<uint64_t, double> baseline;
+  KcReading baseline;
   for (size_t k = 0; k < on.size(); ++k)
     if (!ok(rocprofiler_start_context(count_contexts[on[k]])) ||
         !read_counts(count_contexts[on[k]], baseline))
@@ -538,7 +542,7 @@ KC_API int kc_count_stop(const char *dir) {
       return KC_NOT_OPEN;
     on = counting_on;
   }
-  std::map<uint64_t, double> now;
+  KcReading now;
   bool read = true, stopped = true;
   for (size_t i : on)
     read = read_counts(count_contexts[i], now) && read;
@@ -547,12 +551,19 @@ KC_API int kc_count_stop(const char *dir) {
                        .count();
   for (size_t i : on)
     stopped = ok(rocprofiler_stop_context(count_contexts[i])) && stopped;
-  std::vector<std::pair<std::string, double>> totals;
+  std::vector<std::pair<std::string, KcCounted>> totals;
   uint64_t window;
   {
     std::lock_guard<std::mutex> guard(lock);
+    std::map<uint64_t, KcCounted> by_counter;
+    for (const auto &[instance, reading] : now) {
+      auto opened = count_baseline.find(instance);
+      kc_fold(by_counter[reading.first],
+              reading.second -
+                  (opened == count_baseline.end() ? 0 : opened->second.second));
+    }
     for (const auto &[id, name] : count_names)
-      totals.emplace_back(name, now[id] - count_baseline[id]);
+      totals.emplace_back(name, by_counter[id]);
     window = count_windows;
     counting_on.clear();
     counting = false;

@@ -23,7 +23,7 @@ A rocprofiler-sdk tool that samples kernels' program counters only in windows th
     - -9: no dispatch has been seen yet;
     - -8: a GPU offers no counter of that name;
     - -2: the SDK refused.
-  - **`kc_count_stop(dir)`** reads the counters again and stops the count. It writes `kc_counts.csv` (each counter's total over the window, in its own unit) and `kc_counts_summary.txt` (`seconds`, `gpus`, `count_window`, `counters`). It returns 0, or < 0:
+  - **`kc_count_stop(dir)`** reads the counters again and stops the count. It writes `kc_counts.csv` (per counter: `Value`, the sum of its instances' changes over the window, in its own unit; `Max`, the largest instance's change; `Instances`). A count of work, such as bytes or operations, is its `Value`. A busy-cycle counter that runs once per die, such as GRBM_GUI_ACTIVE, is its `Max`, as the SDK's own formulas reduce it; DC1's sum was 8 dies' worth on MI350X and `kc_counts_summary.txt` (`seconds`, `gpus`, `count_window`, `counters`). It returns 0, or < 0:
     - -5: no count is open;
     - -2: a read or stop failed, and nothing is written;
     - -3: the write failed.

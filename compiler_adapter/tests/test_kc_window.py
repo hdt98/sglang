@@ -78,7 +78,15 @@ int main(int, char** argv) {
     if (names != std::vector<std::string>{"FETCH_SIZE", "SQ_INSTS_VALU_MFMA_MOPS_F8", "GRBM_GUI_ACTIVE"}) return 30;
     if (!kc_names(nullptr).empty() || !kc_names(" , ").empty()) return 31;
     std::string counted;
-    if (!kc_write_counts(argv[1], {{"FETCH_SIZE", 1234567.5}, {"SQ_INSTS_VALU_MFMA_MOPS_F8", 3e12}},
+    // each counter's instances fold to their sum, largest and count (DC1: GRBM runs once per die)
+    KcCounted fetch, busy;
+    kc_fold(fetch, 1234567.5);
+    kc_fold(busy, 5e9), kc_fold(busy, 7e9), kc_fold(busy, 6e9);
+    if (busy.sum != 18e9 || busy.max != 7e9 || busy.instances != 3) return 33;
+    KcCounted idle;
+    kc_fold(idle, -2.0);
+    if (idle.max != -2.0) return 34;  // the first instance sets the largest, whatever its sign
+    if (!kc_write_counts(argv[1], {{"FETCH_SIZE", fetch}, {"GRBM_GUI_ACTIVE", busy}},
                          3.0012345678, 1, 2, &counted)) {
         std::fprintf(stderr, "%s\n", counted.c_str());
         return 1;
@@ -171,11 +179,11 @@ def test_a_counting_window_is_written_as_its_totals(driver, tmp_path):
     seconds, GPUs and number; values in full precision, never rounded away."""
     subprocess.run([str(driver), str(tmp_path)], check=True)
     fields, counted = rows(tmp_path / "kc_counts.csv")
-    assert fields == ["Counter", "Value"]
-    assert [(row["Counter"], float(row["Value"])) for row in counted] == [
-        ("FETCH_SIZE", 1234567.5),
-        ("SQ_INSTS_VALU_MFMA_MOPS_F8", 3e12),
-    ]
+    assert fields == ["Counter", "Value", "Max", "Instances"]
+    assert [
+        (row["Counter"], float(row["Value"]), float(row["Max"]), int(row["Instances"]))
+        for row in counted
+    ] == [("FETCH_SIZE", 1234567.5, 1234567.5, 1), ("GRBM_GUI_ACTIVE", 18e9, 7e9, 3)]
     assert (tmp_path / "kc_counts_summary.txt").read_text() == (
         "seconds 3.001234568\ngpus 1\ncount_window 2\ncounters 2\n"
     )
@@ -207,6 +215,11 @@ def test_counting_never_runs_beside_sampling():
         r"if \(used & \(uint64_t\(1\) << i\)\)\s*on\.push_back\(i\);", start
     )
     assert re.search(r'std::getenv\("KC_COUNT"\)', code) and '!= "1"' in code
+    # each instance is kept apart and folded per counter (DC1: a sum alone multiplied GRBM by 8)
+    assert re.search(
+        r"values\[\{records\[i\]\.agent_id\.handle, records\[i\]\.id\}\]", code
+    )
+    assert "kc_fold(by_counter[reading.first]," in code
     assert "rocprofiler_configure_device_counting_service" in code
     assert "rocprofiler_sample_device_counting_service" in code
     for export in (
