@@ -210,13 +210,27 @@ def test_counting_never_runs_beside_sampling():
         start,
     )
     assert window.index("kc_window_may_start(counting)") < window.index("kc_open(")
-    assert re.search(r"rocprofiler_stop_context\(count_contexts\[i\]\)", stop)
+    assert re.search(r"stop_confirmed\(count_contexts\[i\]\)", stop)
     # a stop, or a failed start, that a context did not confirm keeps the guard: no sampling
     # window may open beside a context still counting (#47 review)
     assert "counting = false;" not in start + stop
     assert re.search(
-        r"stopped\s*=\s*ok\(rocprofiler_stop_context\(count_contexts\[i\]\)\)", stop
+        r"stopped\s*=\s*stop_confirmed\(count_contexts\[i\]\)\s*&&\s*stopped;", stop
     )
+    assert re.search(
+        r"stopped\s*=\s*stop_confirmed\(count_contexts\[on\[k\]\]\)\s*&&\s*stopped;",
+        start,
+    )
+    # a failed start stops only the contexts that started; a context never active is not
+    # counting, so a transient start failure does not latch the guard (#47 review, round 2)
+    assert "fail(KC_SDK_FAILED, started ? k + 1 : k)" in start
+    confirmed = code[code.index("bool stop_confirmed") :]
+    confirmed = confirmed[: confirmed.index("\n}\n")]
+    assert (
+        "ok(status)" in confirmed
+        and "ROCPROFILER_STATUS_ERROR_CONTEXT_NOT_FOUND" in confirmed
+    )
+    assert "ROCPROFILER_STATUS_ERROR_CONTEXT_NOT_STARTED" in confirmed
     assert "counting = kc_still_counting(stopped);" in stop
     assert "counting = kc_still_counting(stopped);" in start
     # a counter set the SDK refuses fails the count, never a window of zeros (#47 review)

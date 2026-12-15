@@ -274,6 +274,16 @@ rocprofiler_status_t note_counters(rocprofiler_agent_id_t,
   return ROCPROFILER_STATUS_SUCCESS;
 }
 
+// Whether `context` is confirmed not counting after a stop: stopped now, or
+// never active (the SDK answers a context it holds no started state for
+// with NOT_FOUND or NOT_STARTED, context/context.cpp; every context here was
+// created at boot, so neither means a lost one).
+bool stop_confirmed(rocprofiler_context_id_t context) {
+  rocprofiler_status_t status = rocprofiler_stop_context(context);
+  return ok(status) || status == ROCPROFILER_STATUS_ERROR_CONTEXT_NOT_FOUND ||
+         status == ROCPROFILER_STATUS_ERROR_CONTEXT_NOT_STARTED;
+}
+
 // Every counter instance's value, read now on `context`'s GPU, by (GPU,
 // instance), with its counter.
 using KcReading =
@@ -498,7 +508,7 @@ KC_API int kc_count_start(const char *names) {
   auto fail = [&](int code, size_t started) {
     bool stopped = true;
     for (size_t k = 0; k < started; ++k)
-      stopped = ok(rocprofiler_stop_context(count_contexts[on[k]])) && stopped;
+      stopped = stop_confirmed(count_contexts[on[k]]) && stopped;
     std::lock_guard<std::mutex> guard(lock);
     counting = kc_still_counting(stopped);
     return code;
@@ -531,7 +541,7 @@ KC_API int kc_count_start(const char *names) {
     }
     if (!started || !configured ||
         !read_counts(count_contexts[on[k]], baseline))
-      return fail(KC_SDK_FAILED, k + 1);
+      return fail(KC_SDK_FAILED, started ? k + 1 : k); // only those started
   }
   std::lock_guard<std::mutex> guard(lock);
   count_baseline = baseline;
@@ -563,7 +573,7 @@ KC_API int kc_count_stop(const char *dir) {
                        std::chrono::steady_clock::now() - count_opened)
                        .count();
   for (size_t i : on)
-    stopped = ok(rocprofiler_stop_context(count_contexts[i])) && stopped;
+    stopped = stop_confirmed(count_contexts[i]) && stopped;
   std::vector<std::pair<std::string, KcCounted>> totals;
   uint64_t window;
   {
