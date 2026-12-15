@@ -38,6 +38,12 @@ int main(int, char** argv) {
     // the stop's wait grows with the samples it has seen, within the route's call
     if (kc_settle_ms(0) != 5000 || kc_settle_ms(1350000) != 6350) return 7;
     if (kc_settle_ms(1ull << 40) != 25000) return 8;
+    // between windows nothing is kept; a closing window keeps only its own dispatches' samples
+    if (kc_notes_dispatches(KcPhase::closed) || !kc_notes_dispatches(KcPhase::open)) return 9;
+    if (kc_notes_dispatches(KcPhase::settling)) return 10;
+    if (kc_takes_sample(KcPhase::closed, true) || kc_takes_sample(KcPhase::closed, false)) return 11;
+    if (!kc_takes_sample(KcPhase::open, true) || !kc_takes_sample(KcPhase::open, false)) return 12;
+    if (!kc_takes_sample(KcPhase::settling, true) || kc_takes_sample(KcPhase::settling, false)) return 13;
     std::map<uint64_t, KcKernelSamples> kernels;
     KcKernelSamples &a = kernels[42];
     a.samples = 10, a.issued = 6;
@@ -151,5 +157,17 @@ def test_the_tool_samples_and_never_counts_dispatches():
     assert not re.search(
         r"\b(MfmaUtil|VALUBusy|FETCH_SIZE|GRBM_GUI_ACTIVE|SQ_[A-Z_]+)\b", code
     )
+    # G36 probe 3: on the image's ROCr (before ROCm/rocm-systems#10691) a stop then a start left
+    # its PC-sampling buffers out of step and the second window's start hung its rank, so the
+    # window context starts once and is never stopped; the phases bound each window
+    assert "rocprofiler_stop_context" not in code
+    assert len(re.findall(r"rocprofiler_start_context\(window_context\)", code)) == 1
+    assert re.search(
+        r"!start\s*\|\|\s*ok\(rocprofiler_start_context\(window_context\)\)", code
+    )
+    assert re.search(r"start\s*=\s*!sampling;", code) and re.search(
+        r"\bsampling\s*=\s*true;", code
+    )
+    assert "kc_notes_dispatches(phase)" in code and "kc_takes_sample(phase" in code
     # a full buffer drops samples, never blocks the runtime
     assert "ROCPROFILER_BUFFER_POLICY_DISCARD" in code and "LOSSLESS" not in code

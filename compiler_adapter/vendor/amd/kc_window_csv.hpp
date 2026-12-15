@@ -45,6 +45,20 @@ inline bool kc_note_dispatch(std::unordered_map<uint64_t, uint64_t> &dispatches,
   return true;
 }
 
+// Where the tool is between and in windows. The sampling context starts at
+// the first window and never stops: before ROCm/rocm-systems#10691 (not in
+// the image's ROCr) a stop then a start left ROCr's PC-sampling buffers out
+// of step, and the next flush spun forever (G36 probe 3: the second window's
+// start hung its rank). Between windows samples are dropped; a closing window
+// notes no new dispatch and still takes its own dispatches' late samples.
+enum class KcPhase { closed, open, settling };
+inline bool kc_notes_dispatches(KcPhase phase) {
+  return phase == KcPhase::open;
+}
+inline bool kc_takes_sample(KcPhase phase, bool attributed) {
+  return phase == KcPhase::open || (phase == KcPhase::settling && attributed);
+}
+
 // A sampling interval the tool runs: a power of two of at least 2^16 cycles.
 // On MI350X 2^20 cost a matmul loop 7% (2.4M samples a minute) and 2^16
 // 2.06x (27M), and both ran to the end (G36's probes of 2026-12-15); the

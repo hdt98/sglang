@@ -15,13 +15,15 @@
 //   Another value leaves the tool unready, and every window says so.
 // - KC_WINDOW_MAX_DISPATCHES: the dispatches a window maps to their kernels
 //   (50000); a sample of a dispatch past it is counted as unattributed.
-// - kc_window_start(): starts sampling the window. 0, or < 0 (KC_NOT_READY:
-//   no sampling configured, or no SDK).
-// - kc_window_stop(dir): stops sampling, waits out the samples taken before
-//   the stop (flushing, for as long as kc_settle_ms gives its samples), and
-//   writes the window under dir (kc_window_csv.hpp): per kernel, folded as the
-//   samples arrived, so the write is small and the rank keeps serving. 0, or
-//   < 0.
+// - kc_window_start(): opens a window; the first also starts sampling, which
+//   then runs until the process exits (KcPhase: a stop then a start hung a
+//   rank on the image's ROCr). 0, or < 0 (KC_NOT_READY: no sampling
+//   configured, or no SDK; KC_NOT_CLOSED: a window is open).
+// - kc_window_stop(dir): closes the window, waits out its dispatches' samples
+//   (flushing, for as long as kc_settle_ms gives its samples), and writes the
+//   window under dir (kc_window_csv.hpp): per kernel, folded as the samples
+//   arrived, so the write is small and the rank keeps serving. 0, or < 0
+//   (KC_NOT_OPEN: no window is open).
 //
 // Each rank process configures every GPU agent at its boot with the same
 // configuration: the SDK lets processes share an agent that way, and each
@@ -42,7 +44,8 @@
 #define KC_API extern "C" __attribute__((visibility("default")))
 
 namespace {
-constexpr int KC_NOT_READY = -1, KC_SDK_FAILED = -2, KC_WRITE_FAILED = -3;
+constexpr int KC_NOT_READY = -1, KC_SDK_FAILED = -2, KC_WRITE_FAILED = -3,
+              KC_NOT_CLOSED = -4, KC_NOT_OPEN = -5;
 constexpr int KC_SETTLE_POLL_MS = 100;
 
 std::mutex lock; // guards everything below once the tool is initialized
@@ -50,7 +53,8 @@ std::unordered_map<uint64_t, KcSymbol> symbols;    // by kernel id
 std::unordered_map<uint64_t, uint64_t> dispatches; // the open window's
 std::map<uint64_t, KcKernelSamples> kernels;       // the open window's
 KcWindowCounts counts;                             // the open window's
-uint64_t records = 0; // samples delivered: the stop waits until they settle
+KcPhase phase = KcPhase::closed;
+bool sampling = false; // the window context started: it never stops
 size_t cap = 50000;
 uint64_t interval = 1ull << 20;
 rocprofiler_context_id_t kernels_context{}, window_context{};
@@ -72,6 +76,8 @@ void on_dispatch(rocprofiler_callback_tracing_record_t record,
       static_cast<rocprofiler_callback_tracing_kernel_dispatch_data_t *>(
           record.payload);
   std::lock_guard<std::mutex> guard(lock);
+  if (!kc_notes_dispatches(phase))
+    return;
   if (!kc_note_dispatch(dispatches, data->dispatch_info.dispatch_id,
                         data->dispatch_info.kernel_id, cap))
     ++counts.over_cap;
@@ -85,9 +91,9 @@ void on_records(rocprofiler_context_id_t, rocprofiler_buffer_id_t,
     rocprofiler_record_header_t *header = headers[i];
     if (header->category != ROCPROFILER_BUFFER_CATEGORY_PC_SAMPLING)
       continue;
-    ++records;
     if (header->kind == ROCPROFILER_PC_SAMPLING_RECORD_INVALID_SAMPLE) {
-      ++counts.invalid;
+      if (kc_takes_sample(phase, false))
+        ++counts.invalid;
       continue;
     }
     if (header->kind != ROCPROFILER_PC_SAMPLING_RECORD_STOCHASTIC_V0_SAMPLE)
@@ -95,8 +101,10 @@ void on_records(rocprofiler_context_id_t, rocprofiler_buffer_id_t,
     auto *sample =
         static_cast<rocprofiler_pc_sampling_record_stochastic_v0_t *>(
             header->payload);
-    ++counts.samples;
     auto found = dispatches.find(sample->dispatch_id);
+    if (!kc_takes_sample(phase, found != dispatches.end()))
+      continue;
+    ++counts.samples;
     if (found == dispatches.end()) {
       ++counts.unattributed;
       continue;
@@ -235,7 +243,7 @@ int initialize(rocprofiler_client_finalize_t, void *) {
                  (unsigned long long)interval, name ? name : "unknown");
     return 0;
   }
-  ready = true; // the window context stays stopped until kc_window_start
+  ready = true; // the window context starts at the first kc_window_start
   return 0;
 }
 
@@ -246,24 +254,38 @@ void finalize(void *) {
 KC_API int kc_window_start() {
   if (!ready)
     return KC_NOT_READY;
+  bool start;
   {
     std::lock_guard<std::mutex> guard(lock);
+    if (phase != KcPhase::closed)
+      return KC_NOT_CLOSED;
     dispatches.clear();
     kernels.clear();
     counts = KcWindowCounts{};
     counts.interval = interval;
+    phase = KcPhase::open;
+    start = !sampling;
   }
-  return ok(rocprofiler_start_context(window_context)) ? 0 : KC_SDK_FAILED;
+  // Outside the lock: the SDK may run this tool's callbacks as it starts.
+  bool started = !start || ok(rocprofiler_start_context(window_context));
+  std::lock_guard<std::mutex> guard(lock);
+  if (!started) {
+    phase = KcPhase::closed;
+    return KC_SDK_FAILED;
+  }
+  sampling = true;
+  return 0;
 }
 
 KC_API int kc_window_stop(const char *dir) {
   if (!ready)
     return KC_NOT_READY;
-  if (!ok(rocprofiler_stop_context(window_context)))
-    return KC_SDK_FAILED;
   uint64_t sampled;
   {
     std::lock_guard<std::mutex> guard(lock);
+    if (phase != KcPhase::open)
+      return KC_NOT_OPEN;
+    phase = KcPhase::settling;
     sampled = counts.samples;
   }
   auto deadline = std::chrono::steady_clock::now() +
@@ -273,7 +295,7 @@ KC_API int kc_window_stop(const char *dir) {
     uint64_t now_seen;
     {
       std::lock_guard<std::mutex> guard(lock);
-      now_seen = records;
+      now_seen = counts.samples;
     }
     if (now_seen == seen || std::chrono::steady_clock::now() > deadline)
       break;
@@ -290,6 +312,7 @@ KC_API int kc_window_stop(const char *dir) {
     seen = counts;
     seen.dispatches = dispatches.size();
     dispatches.clear();
+    phase = KcPhase::closed;
   }
   return kc_write_samples(dir ? dir : ".", window, names, seen, nullptr)
              ? 0
