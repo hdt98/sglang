@@ -69,6 +69,20 @@ int main(int, char** argv) {
     if (kc_open(phase, true) != KC_NOT_CLOSED || kc_close(phase) != KC_NOT_OPEN) return 18;
     phase = KcPhase::closed;  // the stop, once the window is written
     if (kc_open(phase, true) != 0 || phase != KcPhase::open) return 19;
+    // counting never beside sampling: only before the first sampling window, and no window while it runs
+    if (kc_count_may_start(false, false) != 0) return 26;
+    if (kc_count_may_start(true, false) != KC_SAMPLING_RAN || kc_count_may_start(true, true) != KC_SAMPLING_RAN) return 27;
+    if (kc_count_may_start(false, true) != KC_COUNTING) return 28;
+    if (kc_window_may_start(true) != KC_COUNTING || kc_window_may_start(false) != 0) return 29;
+    std::vector<std::string> names = kc_names("FETCH_SIZE, SQ_INSTS_VALU_MFMA_MOPS_F8,,GRBM_GUI_ACTIVE ");
+    if (names != std::vector<std::string>{"FETCH_SIZE", "SQ_INSTS_VALU_MFMA_MOPS_F8", "GRBM_GUI_ACTIVE"}) return 30;
+    if (!kc_names(nullptr).empty() || !kc_names(" , ").empty()) return 31;
+    std::string counted;
+    if (!kc_write_counts(argv[1], {{"FETCH_SIZE", 1234567.5}, {"SQ_INSTS_VALU_MFMA_MOPS_F8", 3e12}},
+                         3.0012345678, 1, 2, &counted)) {
+        std::fprintf(stderr, "%s\n", counted.c_str());
+        return 1;
+    }
     std::map<uint64_t, KcKernelSamples> kernels;
     KcKernelSamples &a = kernels[42];
     a.samples = 10, a.issued = 6;
@@ -152,6 +166,56 @@ def test_a_window_is_written_per_kernel_with_its_reasons(driver, tmp_path):
     )
 
 
+def test_a_counting_window_is_written_as_its_totals(driver, tmp_path):
+    """#643 G36 rates: each counter's total over the window and the window's
+    seconds, GPUs and number; values in full precision, never rounded away."""
+    subprocess.run([str(driver), str(tmp_path)], check=True)
+    fields, counted = rows(tmp_path / "kc_counts.csv")
+    assert fields == ["Counter", "Value"]
+    assert [(row["Counter"], float(row["Value"])) for row in counted] == [
+        ("FETCH_SIZE", 1234567.5),
+        ("SQ_INSTS_VALU_MFMA_MOPS_F8", 3e12),
+    ]
+    assert (tmp_path / "kc_counts_summary.txt").read_text() == (
+        "seconds 3.001234568\ngpus 1\ncount_window 2\ncounters 2\n"
+    )
+
+
+def test_counting_never_runs_beside_sampling():
+    """The SDK warns that counting beside PC sampling can hang the GPU
+    (counters/controller.cpp, pc_sampling/service.cpp at rocm-systems
+    6b0e43f): the tool opens a count only before any sampling window and
+    while none is open, opens no sampling window while it counts, stops
+    the count before its window ends, counts only on its own GPUs, only
+    with KC_COUNT=1, and names no counter itself."""
+    code = re.sub(r"//[^\n]*", "", (VENDOR / "kc_window.cpp").read_text())
+    start = code[code.index("KC_API int kc_count_start") :]
+    start = start[: start.index("KC_API", 1)]
+    stop = code[code.index("KC_API int kc_count_stop") :]
+    stop = stop[: stop.index("KC_API", 1)]
+    window = code[code.index("KC_API int kc_window_start") :]
+    window = window[: window.index("KC_API", 1)]
+    assert re.search(
+        r"kc_count_may_start\(sampling \|\| phase != KcPhase::closed, counting\)",
+        start,
+    )
+    assert window.index("kc_window_may_start(counting)") < window.index("kc_open(")
+    assert re.search(r"rocprofiler_stop_context\(count_contexts\[i\]\)", stop)
+    assert "counting = false;" in stop
+    assert "used_gpus.load(" in start and "KC_NO_AGENT" in start
+    assert re.search(
+        r"if \(used & \(uint64_t\(1\) << i\)\)\s*on\.push_back\(i\);", start
+    )
+    assert re.search(r'std::getenv\("KC_COUNT"\)', code) and '!= "1"' in code
+    assert "rocprofiler_configure_device_counting_service" in code
+    assert "rocprofiler_sample_device_counting_service" in code
+    for export in (
+        r"KC_API\s+int\s+kc_count_start\(\s*const\s+char\s*\*\s*names\s*\)",
+        r"KC_API\s+int\s+kc_count_stop\(\s*const\s+char\s*\*\s*dir\s*\)",
+    ):
+        assert re.search(export, code), export
+
+
 def test_a_window_it_can_t_write_says_why(driver, tmp_path):
     found = subprocess.run(
         [str(driver), str(tmp_path / "missing")], capture_output=True, text=True
@@ -176,7 +240,8 @@ def test_the_tool_samples_and_never_counts_dispatches():
     assert "rocprofiler_configure_pc_sampling_service" in code
     assert "ROCPROFILER_PC_SAMPLING_METHOD_STOCHASTIC" in code
     assert "HOST_TRAP" not in code
-    assert not re.search(r"counting_service|counter_config|create_counter", code)
+    # dispatch counting serializes every kernel (trial v12); the device's own counting does not
+    assert not re.search(r"dispatch_counting", code)
     assert "kc_interval_ok(interval)" in code and "KC_PCS_INTERVAL" in code
     # its stop waits as long as its samples need (G36's probe at 2^16 wrote 27M of them)
     assert "kc_settle_ms(sampled)" in code
@@ -186,7 +251,7 @@ def test_the_tool_samples_and_never_counts_dispatches():
     # G36 probe 3: on the image's ROCr (before ROCm/rocm-systems#10691) a stop then a start left
     # its PC-sampling buffers out of step and the second window's start hung its rank, so the
     # window context starts once and is never stopped; the phases bound each window
-    assert "rocprofiler_stop_context" not in code
+    assert "rocprofiler_stop_context(window_context)" not in code
     assert len(re.findall(r"rocprofiler_start_context\(window_context\)", code)) == 1
     assert re.search(r"start\s*=\s*kc_open\(phase,\s*sampling\);", code)
     assert re.search(

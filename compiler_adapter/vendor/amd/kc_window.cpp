@@ -28,6 +28,11 @@
 //   flush, so the window closes and nothing is written; KC_WRITE_FAILED;
 //   KC_NOT_OPEN: no window is open).
 //
+// - kc_count_start(names), kc_count_stop(dir): with KC_COUNT=1, a counting
+//   window of the GPU's own counters (device counting, totals for the whole
+//   GPU), on the GPUs this process dispatches to; only before the first
+//   sampling window, never beside one (README; kc_count_may_start).
+//
 // Each rank process configures every GPU agent at its boot with the same
 // configuration: the SDK lets processes share an agent that way, and each
 // receives only its own kernels' samples. The compiler adapter's route calls
@@ -38,6 +43,7 @@
 #include <rocprofiler-sdk/registration.h>
 #include <rocprofiler-sdk/rocprofiler.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
@@ -65,6 +71,21 @@ rocprofiler_context_id_t kernels_context{}, window_context{};
 rocprofiler_buffer_id_t buffer{};
 std::vector<rocprofiler_agent_id_t> gpus;
 bool ready = false;
+
+// Device counting (KC_COUNT=1 in the boot env): one counting context per GPU,
+// started only on the GPUs this process dispatched to, so two ranks never
+// count one GPU; never beside sampling (kc_count_may_start).
+bool counting_ready = false, counting = false;
+rocprofiler_context_id_t agents_context{};
+std::vector<rocprofiler_context_id_t> count_contexts; // one per gpus[i]
+std::atomic<uint64_t> used_gpus{0}; // bit i: this process dispatched to gpus[i]
+std::unordered_map<uint64_t, rocprofiler_counter_config_id_t> count_configs;
+std::vector<size_t> counting_on; // the open count's gpus
+std::map<uint64_t, double>
+    count_baseline; // counter id -> its total at the open
+std::map<uint64_t, std::string> count_names; // counter id -> name
+std::chrono::steady_clock::time_point count_opened;
+uint64_t count_windows = 0;
 
 bool ok(rocprofiler_status_t status) {
   return status == ROCPROFILER_STATUS_SUCCESS;
@@ -199,6 +220,105 @@ rocprofiler_status_t sample_on(rocprofiler_agent_id_t agent) {
   return status;
 }
 
+// The GPUs this process dispatches to: the GPUs its counting may start on.
+void on_agent_dispatch(rocprofiler_callback_tracing_record_t record,
+                       rocprofiler_user_data_t *, void *) {
+  if (record.kind != ROCPROFILER_CALLBACK_TRACING_KERNEL_DISPATCH ||
+      record.operation != ROCPROFILER_KERNEL_DISPATCH_ENQUEUE)
+    return;
+  auto *data =
+      static_cast<rocprofiler_callback_tracing_kernel_dispatch_data_t *>(
+          record.payload);
+  for (size_t i = 0; i < gpus.size() && i < 64; ++i)
+    if (gpus[i].handle == data->dispatch_info.agent_id.handle) {
+      used_gpus.fetch_or(uint64_t(1) << i, std::memory_order_relaxed);
+      return;
+    }
+}
+
+// At a counting context's start: the counters the open count asked for.
+void on_count_config(rocprofiler_context_id_t context,
+                     rocprofiler_agent_id_t agent,
+                     rocprofiler_device_counting_agent_cb_t set_config,
+                     void *) {
+  std::lock_guard<std::mutex> guard(lock);
+  auto found = count_configs.find(agent.handle);
+  if (found != count_configs.end())
+    set_config(context, found->second);
+}
+
+struct KcWanted {
+  const std::vector<std::string> *names;
+  std::vector<rocprofiler_counter_id_t> ids;
+  std::map<uint64_t, std::string> found;
+};
+
+rocprofiler_status_t note_counters(rocprofiler_agent_id_t,
+                                   rocprofiler_counter_id_t *counters,
+                                   size_t count, void *data) {
+  auto *wanted = static_cast<KcWanted *>(data);
+  for (size_t i = 0; i < count; ++i) {
+    rocprofiler_counter_info_v0_t info{};
+    if (!ok(rocprofiler_query_counter_info(
+            counters[i], ROCPROFILER_COUNTER_INFO_VERSION_0, &info)) ||
+        !info.name)
+      continue;
+    for (const std::string &name : *wanted->names)
+      if (name == info.name) {
+        wanted->ids.push_back(counters[i]);
+        wanted->found[counters[i].handle] = name;
+      }
+  }
+  return ROCPROFILER_STATUS_SUCCESS;
+}
+
+// Every counter's total over its instances, read now on `context`'s GPU.
+bool read_counts(rocprofiler_context_id_t context,
+                 std::map<uint64_t, double> &totals) {
+  std::vector<rocprofiler_counter_record_t> records(4096);
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    size_t count = records.size();
+    rocprofiler_status_t status = rocprofiler_sample_device_counting_service(
+        context, rocprofiler_user_data_t{}, ROCPROFILER_COUNTER_FLAG_NONE,
+        records.data(), &count);
+    if (status == ROCPROFILER_STATUS_ERROR_OUT_OF_RESOURCES) {
+      records.resize(records.size() * 4);
+      continue;
+    }
+    if (!ok(status))
+      return false;
+    for (size_t i = 0; i < count; ++i) {
+      rocprofiler_counter_id_t id{};
+      if (ok(rocprofiler_query_record_counter_id(records[i].id, &id)))
+        totals[id.handle] += records[i].counter_value;
+    }
+    return true;
+  }
+  return false;
+}
+
+void set_up_counting() {
+  const char *wanted = std::getenv("KC_COUNT");
+  if (!wanted || std::string(wanted) != "1" || gpus.empty() || gpus.size() > 64)
+    return;
+  if (!ok(rocprofiler_create_context(&agents_context)) ||
+      !ok(rocprofiler_configure_callback_tracing_service(
+          agents_context, ROCPROFILER_CALLBACK_TRACING_KERNEL_DISPATCH, nullptr,
+          0, on_agent_dispatch, nullptr)) ||
+      !ok(rocprofiler_start_context(agents_context)))
+    return;
+  for (rocprofiler_agent_id_t agent : gpus) {
+    rocprofiler_context_id_t context{};
+    if (!ok(rocprofiler_create_context(&context)) ||
+        !ok(rocprofiler_configure_device_counting_service(
+            context, rocprofiler_buffer_id_t{.handle = 0}, agent,
+            on_count_config, nullptr)))
+      return;
+    count_contexts.push_back(context);
+  }
+  counting_ready = true;
+}
+
 int initialize(rocprofiler_client_finalize_t, void *) {
   if (const char *text = std::getenv("KC_WINDOW_MAX_DISPATCHES"))
     if (long value = std::atol(text); value > 0)
@@ -223,6 +343,7 @@ int initialize(rocprofiler_client_finalize_t, void *) {
           on_code_object, nullptr)) ||
       !ok(rocprofiler_start_context(kernels_context)))
     return -1;
+  set_up_counting();
   // LOSSLESS: the SDK allocates the second half of a buffer, which takes the
   // records that arrive while the first is flushed, only for this policy.
   // Under DISCARD a flush while sampling runs sends the next record to an
@@ -268,6 +389,8 @@ KC_API int kc_window_start() {
   int start;
   {
     std::lock_guard<std::mutex> guard(lock);
+    if (int refused = kc_window_may_start(counting); refused < 0)
+      return refused;
     start = kc_open(phase, sampling);
     if (start < 0)
       return start;
@@ -334,6 +457,110 @@ KC_API int kc_window_stop(const char *dir) {
   if (!flushed)
     return KC_SDK_FAILED;
   return kc_write_samples(dir ? dir : ".", window, names, seen, nullptr)
+             ? 0
+             : KC_WRITE_FAILED;
+}
+
+// Opens a counting window on this process's GPUs with the counters `names`
+// names (commas or spaces). 0, or < 0: KC_NOT_READY (no KC_COUNT=1), the
+// sampling or counting that refuses it (kc_count_may_start), KC_NO_AGENT (no
+// dispatch seen yet), KC_NO_COUNTER (a GPU offers no counter of that name),
+// KC_SDK_FAILED.
+KC_API int kc_count_start(const char *names) {
+  if (!counting_ready)
+    return KC_NOT_READY;
+  std::vector<std::string> wanted = kc_names(names);
+  std::vector<size_t> on;
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    if (int refused =
+            kc_count_may_start(sampling || phase != KcPhase::closed, counting);
+        refused < 0)
+      return refused;
+    uint64_t used = used_gpus.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < count_contexts.size(); ++i)
+      if (used & (uint64_t(1) << i))
+        on.push_back(i);
+    if (on.empty())
+      return KC_NO_AGENT;
+    if (wanted.empty())
+      return KC_NO_COUNTER;
+    counting = true; // held from here: no window opens meanwhile
+    count_configs.clear();
+    count_names.clear();
+    count_baseline.clear();
+  }
+  auto fail = [&](int code, size_t started) {
+    for (size_t k = 0; k < started; ++k)
+      rocprofiler_stop_context(count_contexts[on[k]]);
+    std::lock_guard<std::mutex> guard(lock);
+    counting = false;
+    return code;
+  };
+  for (size_t i : on) {
+    KcWanted found{&wanted, {}, {}};
+    if (!ok(rocprofiler_iterate_agent_supported_counters(gpus[i], note_counters,
+                                                         &found)) ||
+        found.found.size() != wanted.size())
+      return fail(KC_NO_COUNTER, 0);
+    rocprofiler_counter_config_id_t config{};
+    if (!ok(rocprofiler_create_counter_config(gpus[i], found.ids.data(),
+                                              found.ids.size(), &config)))
+      return fail(KC_SDK_FAILED, 0);
+    std::lock_guard<std::mutex> guard(lock);
+    count_configs[gpus[i].handle] = config;
+    count_names.insert(found.found.begin(), found.found.end());
+  }
+  std::map<uint64_t, double> baseline;
+  for (size_t k = 0; k < on.size(); ++k)
+    if (!ok(rocprofiler_start_context(count_contexts[on[k]])) ||
+        !read_counts(count_contexts[on[k]], baseline))
+      return fail(KC_SDK_FAILED, k + 1);
+  std::lock_guard<std::mutex> guard(lock);
+  count_baseline = baseline;
+  counting_on = on;
+  count_opened = std::chrono::steady_clock::now();
+  ++count_windows;
+  return 0;
+}
+
+// Closes the counting window: reads each counter again, stops the counting
+// (before any sampling window may open), and writes the totals under dir.
+// 0, or < 0: KC_NOT_READY, KC_NOT_OPEN (none open), KC_SDK_FAILED (a read or
+// stop failed: nothing is written), KC_WRITE_FAILED.
+KC_API int kc_count_stop(const char *dir) {
+  if (!counting_ready)
+    return KC_NOT_READY;
+  std::vector<size_t> on;
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    if (!counting || counting_on.empty())
+      return KC_NOT_OPEN;
+    on = counting_on;
+  }
+  std::map<uint64_t, double> now;
+  bool read = true, stopped = true;
+  for (size_t i : on)
+    read = read_counts(count_contexts[i], now) && read;
+  double seconds = std::chrono::duration<double>(
+                       std::chrono::steady_clock::now() - count_opened)
+                       .count();
+  for (size_t i : on)
+    stopped = ok(rocprofiler_stop_context(count_contexts[i])) && stopped;
+  std::vector<std::pair<std::string, double>> totals;
+  uint64_t window;
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    for (const auto &[id, name] : count_names)
+      totals.emplace_back(name, now[id] - count_baseline[id]);
+    window = count_windows;
+    counting_on.clear();
+    counting = false;
+  }
+  if (!read || !stopped)
+    return KC_SDK_FAILED;
+  return kc_write_counts(dir ? dir : ".", totals, seconds, on.size(), window,
+                         nullptr)
              ? 0
              : KC_WRITE_FAILED;
 }

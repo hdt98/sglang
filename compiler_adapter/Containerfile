@@ -99,7 +99,7 @@ RUN core="$(python3 -c 'import _rocm_sdk_core, os; print(os.path.dirname(_rocm_s
       -o /opt/compiler_adapter/lib/libkc_window.so /tmp/kc_window/kc_window.cpp \
       -I"$devel/include" -L"$core/lib" -lrocprofiler-sdk -Wl,--disable-new-dtags,-rpath,"$core/lib" \
  && rm -rf /tmp/kc_window \
- && for symbol in rocprofiler_configure kc_window_start kc_window_stop; do \
+ && for symbol in rocprofiler_configure kc_window_start kc_window_stop kc_count_start kc_count_stop; do \
       nm -D --defined-only /opt/compiler_adapter/lib/libkc_window.so | grep -q " T $symbol$" || exit 1; \
     done \
  && test "$(LD_LIBRARY_PATH="$devel/lib" ldd /opt/compiler_adapter/lib/libkc_window.so \
