@@ -217,10 +217,15 @@ int initialize(rocprofiler_client_finalize_t, void *) {
           on_code_object, nullptr)) ||
       !ok(rocprofiler_start_context(kernels_context)))
     return -1;
-  // DISCARD: a full buffer drops samples rather than block the runtime
+  // LOSSLESS: the SDK allocates the second half of a buffer, which takes the
+  // records that arrive while the first is flushed, only for this policy.
+  // Under DISCARD a flush while sampling runs sends the next record to an
+  // empty half, which the image's SDK treats as fatal (buffer.hpp's "too
+  // small (size=0)": G36 probe 4 aborted a rank at its first window's close).
+  // A full buffer then waits for the flush, which on_records keeps short.
   if (!ok(rocprofiler_create_context(&window_context)) ||
       !ok(rocprofiler_create_buffer(window_context, 64u << 20, 32u << 20,
-                                    ROCPROFILER_BUFFER_POLICY_DISCARD,
+                                    ROCPROFILER_BUFFER_POLICY_LOSSLESS,
                                     on_records, nullptr, &buffer)) ||
       !ok(rocprofiler_configure_callback_tracing_service(
           window_context, ROCPROFILER_CALLBACK_TRACING_KERNEL_DISPATCH, nullptr,

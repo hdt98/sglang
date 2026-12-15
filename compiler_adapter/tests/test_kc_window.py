@@ -185,5 +185,7 @@ def test_the_tool_samples_and_never_counts_dispatches():
     assert re.search(r"kc_close\(phase\)", stop)
     assert "rocprofiler_flush_buffer(buffer)" in stop and "kc_write_samples(" in stop
     assert re.search(r"phase\s*=\s*KcPhase::closed;", stop)
-    # a full buffer drops samples, never blocks the runtime
-    assert "ROCPROFILER_BUFFER_POLICY_DISCARD" in code and "LOSSLESS" not in code
+    # G36 probe 4: the SDK allocates a buffer's second half only for LOSSLESS, and a flush while
+    # sampling runs (every close, now that sampling never stops) sent the next record to DISCARD's
+    # empty half, which the image's SDK aborts on
+    assert "ROCPROFILER_BUFFER_POLICY_LOSSLESS" in code and "DISCARD" not in code
