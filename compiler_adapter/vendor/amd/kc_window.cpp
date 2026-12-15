@@ -541,7 +541,10 @@ KC_API int kc_count_start(const char *names) {
     }
     if (!started || !configured ||
         !read_counts(count_contexts[on[k]], baseline))
-      return fail(KC_SDK_FAILED, started ? k + 1 : k); // only those started
+      // k too: the SDK marks a context active before its services start,
+      // so a failed start may leave it counting; stop_confirmed reads one
+      // never active as stopped (#47 review, round 3)
+      return fail(KC_SDK_FAILED, k + 1);
   }
   std::lock_guard<std::mutex> guard(lock);
   count_baseline = baseline;

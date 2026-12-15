@@ -221,9 +221,10 @@ def test_counting_never_runs_beside_sampling():
         r"stopped\s*=\s*stop_confirmed\(count_contexts\[on\[k\]\]\)\s*&&\s*stopped;",
         start,
     )
-    # a failed start stops only the contexts that started; a context never active is not
-    # counting, so a transient start failure does not latch the guard (#47 review, round 2)
-    assert "fail(KC_SDK_FAILED, started ? k + 1 : k)" in start
+    # a failed start stops every context it asked to start, the failed one too (the SDK marks
+    # it active before its services start, #47 review round 3); stop_confirmed reads one
+    # never active as stopped, so a transient failure does not latch the guard (round 2)
+    assert "fail(KC_SDK_FAILED, k + 1)" in start and "started ? k + 1 : k" not in start
     confirmed = code[code.index("bool stop_confirmed") :]
     confirmed = confirmed[: confirmed.index("\n}\n")]
     assert (
