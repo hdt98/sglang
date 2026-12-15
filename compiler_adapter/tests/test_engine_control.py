@@ -2066,6 +2066,46 @@ def test_a_bystander_watchdog_waits_out_another_workers_reload(tmp_path):
     assert fired[-1] == "stopped"
 
 
+def test_a_watchdog_survives_reloads_on_a_run_root_over_nfs(tmp_path):
+    # On NFS an exclusive flock is a POSIX write lock: the kernel answers
+    # EBADF for a descriptor not open for writing. The watchdog's probe
+    # after the first reload created the lock file died there (G36 v8-v12).
+    import errno
+    import fcntl
+
+    from compiler_adapter.watchdog import _ForwardWatchdog
+
+    real_flock = fcntl.flock
+
+    def nfs_flock(descriptor, operation):
+        writable = fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_ACCMODE
+        if operation & fcntl.LOCK_EX and writable == os.O_RDONLY:
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        return real_flock(descriptor, operation)
+
+    lock_path = tmp_path / "control" / "hot-reload.lock"
+    _progress_file(tmp_path, 0, 7, True)
+    watchdog = _ForwardWatchdog(
+        sample=lambda: progress.sample_forward_progress(tmp_path, (0,)),
+        record=lambda record: None,
+        stop_engine=lambda: None,
+        timeout_seconds=10,
+        poll_seconds=1,
+        expected_ranks=(0,),
+        busy=lambda: relay._file_lock_held(lock_path),
+    )
+    with patch.object(fcntl, "flock", nfs_flock):
+        for now in range(3):  # three reloads, each probed while held and after
+            held = asyncio.run(relay._acquire_file_lock(lock_path, 0))
+            try:
+                assert relay._file_lock_held(lock_path) is True
+                assert watchdog.probe(now=now) is False
+            finally:
+                relay._release_file_lock(held)
+            assert relay._file_lock_held(lock_path) is False
+            assert watchdog.probe(now=now) is False
+
+
 def _gate(tmp_path, paused):
     records._write_record(
         tmp_path / "progress" / "rank-0.json",
