@@ -86,3 +86,22 @@ RUN core="$(python3 -c 'import _rocm_sdk_core, os; print(os.path.dirname(_rocm_s
  && cmp -s "$devel/bin/rocprof-attach" "$core/bin/rocprof-attach" \
  && { test -e /opt/rocm-sdk-core || ln -s "$core" /opt/rocm-sdk-core; } \
  && test "$(readlink -f /opt/rocm-sdk-core)" = "$(readlink -f "$core")"
+# The kernel window tool (vendor/amd, sonle5/nexus-compiler#643 G36): a profiler the engine
+# loads at its boot (ROCP_TOOL_LIBRARIES) that samples only in the windows the compiler opens and closes
+# through the attach route's calls, and writes each window as it closes. It is built against the SDK
+# the engine's torch loads (core), with core as its RPATH rather than its RUNPATH, so devel on
+# LD_LIBRARY_PATH never resolves it: one tree, as above.
+COPY compiler_adapter/vendor/amd /tmp/kc_window
+RUN core="$(python3 -c 'import _rocm_sdk_core, os; print(os.path.dirname(_rocm_sdk_core.__file__))')" \
+ && devel="$(python3 -c 'import _rocm_sdk_devel, os; print(os.path.dirname(_rocm_sdk_devel.__file__))')" \
+ && mkdir -p /opt/compiler_adapter/lib \
+ && g++ -std=c++17 -O2 -Wall -Wextra -shared -fPIC -D__HIP_PLATFORM_AMD__ \
+      -o /opt/compiler_adapter/lib/libkc_window.so /tmp/kc_window/kc_window.cpp \
+      -I"$devel/include" -L"$core/lib" -lrocprofiler-sdk -Wl,--disable-new-dtags,-rpath,"$core/lib" \
+ && rm -rf /tmp/kc_window \
+ && for symbol in rocprofiler_configure kc_window_start kc_window_stop; do \
+      nm -D --defined-only /opt/compiler_adapter/lib/libkc_window.so | grep -q " T $symbol$" || exit 1; \
+    done \
+ && test "$(LD_LIBRARY_PATH="$devel/lib" ldd /opt/compiler_adapter/lib/libkc_window.so \
+      | awk '/librocprofiler-sdk.so.1/{print $3}' | xargs readlink -f)" \
+      = "$(readlink -f "$core/lib/librocprofiler-sdk.so.1")"

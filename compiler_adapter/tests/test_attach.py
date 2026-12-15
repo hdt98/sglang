@@ -7,6 +7,8 @@ which process it was asked to attach to and where it was told to write.
 """
 
 import asyncio
+import ctypes
+import ctypes.util
 import json
 import os
 import signal
@@ -627,3 +629,192 @@ def test_a_step_with_no_devel_package_fails_the_build_before_linking(tmp_path):
     assert code != 0
     assert sorted(path.name for path in lib.iterdir()) == sorted(NAMES)
     assert not (tmp_path / "rocm-sdk-core").exists()
+
+
+#: libc, which every Python process has loaded: a call reaches it in-process.
+LIBC = ctypes.util.find_library("c")
+
+
+def call(function, *args, library=LIBC):
+    return {"library": library, "function": function, "args": list(args)}
+
+
+def calls_body(*calls, **changes):
+    return {
+        "calls": list(calls),
+        "duration_ms": 50,
+        "output_dir": "/evidence/profile/kr-c",
+        **changes,
+    }
+
+
+@pytest.mark.parametrize(
+    "bad, said",
+    [
+        ({**calls_body(call("getpid")), "argvs": [WRITE]}, "one of the two"),
+        ({"duration_ms": 50, "output_dir": "/evidence/x"}, "one of the two"),
+        (calls_body(), "non-empty list of calls"),
+        (
+            calls_body({"library": LIBC, "function": "getpid"}),
+            "{library, function, args}",
+        ),
+        (calls_body(call("get pid")), "C identifier"),
+        (calls_body(call("getpid", library="")), "non-empty string"),
+        (calls_body(call("abs", 1.5)), "ints and strings"),
+        (calls_body(call("abs", True)), "ints and strings"),
+        (calls_body(call("strlen", "{duration_ms}")), "{duration_ms}"),
+        (calls_body(call("getpid"), attaches=True), "never attaches"),
+        (calls_body(call("getpid"), duration_ms=0), "duration_ms"),
+    ],
+)
+def test_a_call_that_is_not_a_bounded_in_process_call_is_refused(bad, said):
+    with pytest.raises(ValueError, match=said.replace("{", r"\{").replace("}", r"\}")):
+        attach.parse_attach_request(bad)
+
+
+def test_a_call_runs_in_the_rank_s_own_process_and_records_what_it_returned(
+    tmp_path,
+):
+    """Each rank makes its call (rank k, call k mod their count) in its own
+    process, with its string args' placeholders filled, and records the int
+    the function returned; success is every call returning 0."""
+    control, out = tmp_path / "control", tmp_path / "out"
+    for rank in (0, 1):
+        attach.start_attach_poller(control, rank, poll_seconds=0.02)
+    answer, status = serve(
+        control,
+        2,
+        calls_body(call("getpid"), call("strlen", "{output_dir}"), output_dir=str(out)),
+    )
+    by_rank = {record["rank"]: record for record in answer["ranks"]}
+    assert status == 200 and set(by_rank[0]) == SCHEMA_FIELDS
+    assert by_rank[0]["returncode"] == os.getpid()  # in-process: the rank's own pid
+    assert by_rank[1]["returncode"] == len(f"{out}/rank-1")
+    assert by_rank[1]["argv"] == [LIBC, "strlen", f"{out}/rank-1"]
+    assert (out / "rank-0").is_dir() and not answer["success"]
+
+
+def test_a_call_s_negative_int_is_recorded_negative(tmp_path):
+    """A tool's call returns a C int, its failures negative (the window
+    tool's -1 not ready): G36 probe 2 read -1 as 4294967295 when the call
+    was read as a long long. Rank 0 calls atoi("-1"), rank 1 atoi("-3")."""
+    control, out = tmp_path / "control", tmp_path / "out"
+    for rank in (0, 1):
+        attach.start_attach_poller(control, rank, poll_seconds=0.02)
+    answer, status = serve(
+        control,
+        2,
+        calls_body(call("atoi", "-1"), call("atoi", "-3"), output_dir=str(out)),
+    )
+    by_rank = {record["rank"]: record for record in answer["ranks"]}
+    assert (by_rank[0]["returncode"], by_rank[1]["returncode"]) == (-1, -3)
+    assert not answer["success"]
+
+
+def test_a_call_is_read_as_a_c_int(tmp_path, monkeypatch):
+    """Whatever the platform leaves in a register's upper half (macOS read
+    the long long sign-extended, the engine's Linux zero-extended), a call
+    is declared to return a C int."""
+    declared = []
+    real = attach.ctypes.CDLL
+
+    class Library:
+        def __init__(self, *args, **kwargs):
+            self.library = real(*args, **kwargs)
+
+        def __getattr__(self, name):
+            function = getattr(self.library, name)
+            declared.append(function)
+            return function
+
+    monkeypatch.setattr(attach.ctypes, "CDLL", Library)
+    control = tmp_path / "control"
+    attach.start_attach_poller(control, 0, poll_seconds=0.02)
+    serve(control, 1, calls_body(call("atoi", "-1"), output_dir=str(tmp_path / "out")))
+    assert declared and all(function.restype is ctypes.c_int for function in declared)
+
+
+def test_a_call_never_loads_a_library(tmp_path, monkeypatch):
+    """A call reaches only a library its process already loaded
+    (RTLD_NOLOAD): one it has not loaded is the call's error, and nothing
+    is loaded for it."""
+    modes, real = [], ctypes.CDLL
+    monkeypatch.setattr(
+        attach.ctypes,
+        "CDLL",
+        lambda name, mode=0: (modes.append(mode), real(name, mode=mode))[1],
+    )
+    control = tmp_path / "control"
+    attach.start_attach_poller(control, 0, poll_seconds=0.02)
+    answer, status = serve(
+        control,
+        1,
+        calls_body(
+            call("nothing", library="libno_such_kc_window.so"),
+            output_dir=str(tmp_path / "a"),
+        ),
+    )
+    (record,) = answer["ranks"]
+    assert status == 200 and record["returncode"] is None
+    assert "this process has not loaded libno_such_kc_window.so" in record["error"]
+    answer, status = serve(
+        control, 1, calls_body(call("getpid"), output_dir=str(tmp_path / "b"))
+    )
+    assert answer["ranks"][0]["returncode"] == os.getpid()
+    assert len(modes) == 2 and all(mode & os.RTLD_NOLOAD for mode in modes)
+
+
+def test_a_function_the_library_lacks_is_the_call_s_error(tmp_path):
+    control = tmp_path / "control"
+    attach.start_attach_poller(control, 0, poll_seconds=0.02)
+    answer, status = serve(
+        control,
+        1,
+        calls_body(call("no_such_function_kc"), output_dir=str(tmp_path / "o")),
+    )
+    (record,) = answer["ranks"]
+    assert status == 200 and record["returncode"] is None
+    assert record["error"].startswith("AttributeError")
+
+
+def test_a_call_that_outlives_its_bound_is_left_and_the_poller_goes_on(tmp_path):
+    """A thread can't be ended: a call still running at its bound is left to
+    finish, its record says so, and the next request runs."""
+    control = tmp_path / "control"
+    attach.start_attach_poller(control, 0, poll_seconds=0.02, grace_seconds=0.3)
+    answer, status = serve(
+        control,
+        1,
+        calls_body(call("sleep", 3), output_dir=str(tmp_path / "a")),
+        grace_seconds=0.3,
+    )
+    (record,) = answer["ranks"]
+    assert (
+        record["ended"]
+        and record["error"] == "the call did not return within its bound"
+    )
+    assert record["returncode"] is None and record["seconds"] < 2
+    answer, status = serve(
+        control,
+        1,
+        calls_body(call("getpid"), output_dir=str(tmp_path / "b")),
+        grace_seconds=0.3,
+    )
+    assert status == 200 and answer["ranks"][0]["returncode"] == os.getpid()
+
+
+def test_a_call_is_never_an_attach(tmp_path):
+    """The attach-once guard counts attaches alone: a call runs before and
+    after an attach, and an attach after calls is the process's first."""
+    control, out = tmp_path / "control", tmp_path / "out"
+    attach.start_attach_poller(control, 0, poll_seconds=0.02)
+    first, _ = serve(control, 1, calls_body(call("getpid"), output_dir=str(out / "c1")))
+    assert first["ranks"][0]["returncode"] == os.getpid()
+    attached, _ = serve(control, 1, body(output_dir=str(out / "a")))
+    assert attached["success"]
+    again, _ = serve(control, 1, calls_body(call("getpid"), output_dir=str(out / "c2")))
+    assert (
+        again["ranks"][0]["returncode"] == os.getpid()
+        and again["ranks"][0]["error"] is None
+    )
+    assert attach.parse_attach_request(calls_body(call("getpid")))["attaches"] is False
