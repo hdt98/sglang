@@ -9,6 +9,7 @@
 // fills the records from its SDK.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +18,8 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 // A kernel's name as a kernel trace gives it: the SDK's symbol without its
 // descriptor suffix (".kd"), demangled where it is a mangled C++ name, else as
@@ -186,6 +189,97 @@ kc_write_samples(const std::string &dir,
   reasons.flush();
   summary.flush();
   if (!table || !reasons || !summary) {
+    if (why)
+      *why = "a write under " + dir + " failed";
+    return false;
+  }
+  return true;
+}
+
+// Device counting (sonle5/nexus-compiler#643 G36, the window's achieved rates):
+// the GPU's own counters read over a window, totals for the whole GPU, never
+// per kernel and never per dispatch (the SDK's device counting service
+// serializes nothing). It never overlaps sampling: the SDK warns that counting
+// beside PC sampling can hang the GPU, so counting opens only before the first
+// sampling window, and no sampling window opens while counting runs.
+constexpr int KC_SAMPLING_RAN = -6, KC_COUNTING = -7, KC_NO_COUNTER = -8,
+              KC_NO_AGENT = -9;
+inline int kc_count_may_start(bool sampled, bool counting) {
+  return sampled ? KC_SAMPLING_RAN : counting ? KC_COUNTING : 0;
+}
+// Whether the count still holds the guard after its contexts were asked to
+// stop: a context that did not confirm its stop may still be counting, so
+// the guard stays for the rest of the process (no sampling window, no count;
+// #47 review).
+inline bool kc_still_counting(bool all_stopped) { return !all_stopped; }
+inline int kc_window_may_start(bool counting) {
+  return counting ? KC_COUNTING : 0;
+}
+
+// The counter names a call names, split on commas or spaces; empty ones
+// dropped.
+inline std::vector<std::string> kc_names(const char *text) {
+  std::vector<std::string> names;
+  std::string name;
+  for (const char *c = text ? text : "";; ++c) {
+    if (*c == ',' || *c == ' ' || *c == '\0') {
+      if (!name.empty())
+        names.push_back(name);
+      name.clear();
+      if (*c == '\0')
+        break;
+    } else {
+      name += *c;
+    }
+  }
+  return names;
+}
+
+// A counter over a window, from each of its instances' change: their sum,
+// their largest, and how many. Counts of work (bytes, operations) add over
+// instances; a busy-cycle counter such as GRBM_GUI_ACTIVE runs once per die
+// and is read as its largest (the SDK's own formulas reduce it with max), so
+// the sum alone would multiply it by the dies (DC1: 8 on MI350X).
+struct KcCounted {
+  double sum = 0, max = 0;
+  size_t instances = 0;
+};
+inline void kc_fold(KcCounted &counted, double change) {
+  counted.sum += change;
+  counted.max = counted.instances ? std::max(counted.max, change) : change;
+  ++counted.instances;
+}
+
+// One counting window as kc_counts.csv (each counter's Value, the sum of its
+// instances' changes over the window and the rank's GPUs, in the counter's
+// own unit; Max, the largest instance's; Instances) and kc_counts_summary.txt
+// (its seconds, GPUs and number in the process).
+inline bool
+kc_write_counts(const std::string &dir,
+                const std::vector<std::pair<std::string, KcCounted>> &totals,
+                double seconds, size_t gpus, uint64_t window,
+                std::string *why) {
+  std::ofstream table(dir + "/kc_counts.csv"),
+      summary(dir + "/kc_counts_summary.txt");
+  if (!table || !summary) {
+    if (why)
+      *why = "can't write under " + dir;
+    return false;
+  }
+  table << "\"Counter\",\"Value\",\"Max\",\"Instances\"\n";
+  char value[64], max[64];
+  for (const auto &[name, total] : totals) {
+    std::snprintf(value, sizeof(value), "%.17g", total.sum);
+    std::snprintf(max, sizeof(max), "%.17g", total.max);
+    table << kc_quote(name) << "," << value << "," << max << ","
+          << total.instances << "\n";
+  }
+  std::snprintf(value, sizeof(value), "%.9f", seconds);
+  summary << "seconds " << value << "\ngpus " << gpus << "\ncount_window "
+          << window << "\ncounters " << totals.size() << "\n";
+  table.flush();
+  summary.flush();
+  if (!table || !summary) {
     if (why)
       *why = "a write under " + dir + " failed";
     return false;
