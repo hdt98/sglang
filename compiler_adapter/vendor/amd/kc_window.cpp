@@ -44,8 +44,7 @@
 #define KC_API extern "C" __attribute__((visibility("default")))
 
 namespace {
-constexpr int KC_NOT_READY = -1, KC_SDK_FAILED = -2, KC_WRITE_FAILED = -3,
-              KC_NOT_CLOSED = -4, KC_NOT_OPEN = -5;
+constexpr int KC_NOT_READY = -1, KC_SDK_FAILED = -2, KC_WRITE_FAILED = -3;
 constexpr int KC_SETTLE_POLL_MS = 100;
 
 std::mutex lock; // guards everything below once the tool is initialized
@@ -55,6 +54,7 @@ std::map<uint64_t, KcKernelSamples> kernels;       // the open window's
 KcWindowCounts counts;                             // the open window's
 KcPhase phase = KcPhase::closed;
 bool sampling = false; // the window context started: it never stops
+uint64_t opened = 0, sampling_from = 0; // windows opened; the one that began it
 size_t cap = 50000;
 uint64_t interval = 1ull << 20;
 rocprofiler_context_id_t kernels_context{}, window_context{};
@@ -254,26 +254,30 @@ void finalize(void *) {
 KC_API int kc_window_start() {
   if (!ready)
     return KC_NOT_READY;
-  bool start;
+  int start;
   {
     std::lock_guard<std::mutex> guard(lock);
-    if (phase != KcPhase::closed)
-      return KC_NOT_CLOSED;
+    start = kc_open(phase, sampling);
+    if (start < 0)
+      return start;
     dispatches.clear();
     kernels.clear();
     counts = KcWindowCounts{};
     counts.interval = interval;
-    phase = KcPhase::open;
-    start = !sampling;
+    counts.window = ++opened;
   }
   // Outside the lock: the SDK may run this tool's callbacks as it starts.
-  bool started = !start || ok(rocprofiler_start_context(window_context));
+  bool started = start == 0 || ok(rocprofiler_start_context(window_context));
   std::lock_guard<std::mutex> guard(lock);
   if (!started) {
     phase = KcPhase::closed;
     return KC_SDK_FAILED;
   }
-  sampling = true;
+  if (start == 1) {
+    sampling = true;
+    sampling_from = counts.window;
+  }
+  counts.sampling_from = sampling_from;
   return 0;
 }
 
@@ -283,9 +287,9 @@ KC_API int kc_window_stop(const char *dir) {
   uint64_t sampled;
   {
     std::lock_guard<std::mutex> guard(lock);
-    if (phase != KcPhase::open)
-      return KC_NOT_OPEN;
-    phase = KcPhase::settling;
+    int closed = kc_close(phase);
+    if (closed < 0)
+      return closed;
     sampled = counts.samples;
   }
   auto deadline = std::chrono::steady_clock::now() +

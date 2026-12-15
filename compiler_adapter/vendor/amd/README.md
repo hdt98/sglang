@@ -11,7 +11,7 @@ A rocprofiler-sdk tool that samples kernels' program counters only in windows th
 - **`kc_window_stop(dir)`:** closes the window: no new dispatch joins it, and only its own dispatches' samples still count. It flushes until no new one arrives, waiting 5 s plus 1 ms per 1,000 samples the window has seen, at most 25 s (`kc_settle_ms`), within the route's 30 s call. Samples are folded per kernel as they arrive, so the write is small and the rank keeps serving. It then writes the window under `dir` (`kc_window_csv.hpp`). It returns 0, -3 when the write failed, or -5 when no window is open. The files:
   - `kc_pc_kernels.csv`: one row per kernel, with its samples, how many issued an instruction, and its registers;
   - `kc_pc_reasons.csv`: one row per kernel and reason, either a sampled instruction's type or why a sampled wave issued none;
-  - `kc_window_summary.txt`: the window's samples, unattributed, invalid, dispatches, over-cap and interval.
+  - `kc_window_summary.txt`: the window's samples, unattributed, invalid, dispatches, over-cap and interval, then `window` (its number in the process) and `sampling_from_window` (the window whose start began the sampling, which has run since then and runs until the process exits).
 - **Always on:** the tool records each kernel's name and registers when its code object loads, so a window names kernels loaded before it opened. It writes nothing at exit.
 - **Every rank configures every GPU the same way** when it boots. The SDK lets processes share a GPU on one configuration, and each process gets only its own kernels' samples.
 

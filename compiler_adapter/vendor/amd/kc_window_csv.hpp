@@ -29,9 +29,11 @@ struct KcKernelSamples {
 };
 
 // What one window saw apart from its kernels.
+// `window` is its number in the process, and `sampling_from` the number of
+// the window whose start began the sampling that runs until exit (KcPhase).
 struct KcWindowCounts {
   uint64_t samples = 0, unattributed = 0, invalid = 0, dispatches = 0,
-           over_cap = 0, interval = 0;
+           over_cap = 0, interval = 0, window = 0, sampling_from = 0;
 };
 
 // The window's record of the dispatch `id`'s kernel, kept if the window holds
@@ -57,6 +59,23 @@ inline bool kc_notes_dispatches(KcPhase phase) {
 }
 inline bool kc_takes_sample(KcPhase phase, bool attributed) {
   return phase == KcPhase::open || (phase == KcPhase::settling && attributed);
+}
+constexpr int KC_NOT_CLOSED = -4, KC_NOT_OPEN = -5;
+// Opens a window: KC_NOT_CLOSED while one is open, else 1 when its start must
+// begin sampling (no window began it yet), 0 when sampling runs already.
+inline int kc_open(KcPhase &phase, bool sampling) {
+  if (phase != KcPhase::closed)
+    return KC_NOT_CLOSED;
+  phase = KcPhase::open;
+  return sampling ? 0 : 1;
+}
+// Closes the open window to new dispatches (KC_NOT_OPEN when none is open);
+// its stop sets it closed once its samples are written.
+inline int kc_close(KcPhase &phase) {
+  if (phase != KcPhase::open)
+    return KC_NOT_OPEN;
+  phase = KcPhase::settling;
+  return 0;
 }
 
 // A sampling interval the tool runs: a power of two of at least 2^16 cycles.
@@ -126,7 +145,9 @@ kc_write_samples(const std::string &dir,
           << counts.unattributed << "\ninvalid " << counts.invalid
           << "\nkernels " << kernels.size() << "\nwithout_symbol " << unnamed
           << "\ndispatches " << counts.dispatches << "\nover_cap "
-          << counts.over_cap << "\ninterval " << counts.interval << "\n";
+          << counts.over_cap << "\ninterval " << counts.interval << "\nwindow "
+          << counts.window << "\nsampling_from_window " << counts.sampling_from
+          << "\n";
   table.flush();
   reasons.flush();
   summary.flush();

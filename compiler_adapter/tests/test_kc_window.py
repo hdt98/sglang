@@ -44,6 +44,15 @@ int main(int, char** argv) {
     if (kc_takes_sample(KcPhase::closed, true) || kc_takes_sample(KcPhase::closed, false)) return 11;
     if (!kc_takes_sample(KcPhase::open, true) || !kc_takes_sample(KcPhase::open, false)) return 12;
     if (!kc_takes_sample(KcPhase::settling, true) || kc_takes_sample(KcPhase::settling, false)) return 13;
+    // the first window's start begins sampling; a window after a close never starts it again
+    KcPhase phase = KcPhase::closed;
+    if (kc_close(phase) != KC_NOT_OPEN || phase != KcPhase::closed) return 14;
+    if (kc_open(phase, false) != 1 || phase != KcPhase::open) return 15;
+    if (kc_open(phase, true) != KC_NOT_CLOSED || phase != KcPhase::open) return 16;
+    if (kc_close(phase) != 0 || phase != KcPhase::settling) return 17;
+    if (kc_open(phase, true) != KC_NOT_CLOSED || kc_close(phase) != KC_NOT_OPEN) return 18;
+    phase = KcPhase::closed;  // the stop, once the window is written
+    if (kc_open(phase, true) != 0 || phase != KcPhase::open) return 19;
     std::map<uint64_t, KcKernelSamples> kernels;
     KcKernelSamples &a = kernels[42];
     a.samples = 10, a.issued = 6;
@@ -56,6 +65,7 @@ int main(int, char** argv) {
     KcWindowCounts counts;
     counts.samples = 15, counts.unattributed = 3, counts.invalid = 1;
     counts.dispatches = 2, counts.over_cap = 1, counts.interval = 1048576;
+    counts.window = 2, counts.sampling_from = 1;
     std::string why;
     if (kc_write_samples(argv[1], kernels, symbols, counts, &why)) return 0;
     std::fprintf(stderr, "%s\n", why.c_str());
@@ -122,7 +132,7 @@ def test_a_window_is_written_per_kernel_with_its_reasons(driver, tmp_path):
     }
     assert (tmp_path / "kc_window_summary.txt").read_text() == (
         "samples 15\nunattributed 3\ninvalid 1\nkernels 2\nwithout_symbol 1\n"
-        "dispatches 2\nover_cap 1\ninterval 1048576\n"
+        "dispatches 2\nover_cap 1\ninterval 1048576\nwindow 2\nsampling_from_window 1\n"
     )
 
 
@@ -162,12 +172,18 @@ def test_the_tool_samples_and_never_counts_dispatches():
     # window context starts once and is never stopped; the phases bound each window
     assert "rocprofiler_stop_context" not in code
     assert len(re.findall(r"rocprofiler_start_context\(window_context\)", code)) == 1
+    assert re.search(r"start\s*=\s*kc_open\(phase,\s*sampling\);", code)
     assert re.search(
-        r"!start\s*\|\|\s*ok\(rocprofiler_start_context\(window_context\)\)", code
+        r"start\s*==\s*0\s*\|\|\s*ok\(rocprofiler_start_context\(window_context\)\)",
+        code,
     )
-    assert re.search(r"start\s*=\s*!sampling;", code) and re.search(
-        r"\bsampling\s*=\s*true;", code
-    )
+    assert re.search(r"if\s*\(start\s*==\s*1\)\s*\{\s*sampling\s*=\s*true;", code)
     assert "kc_notes_dispatches(phase)" in code and "kc_takes_sample(phase" in code
+    # a close stops new dispatches joining, flushes its samples, and writes the window
+    stop = code[code.index("KC_API int kc_window_stop") :]
+    stop = stop[: stop.index("KC_API", 1)]
+    assert re.search(r"kc_close\(phase\)", stop)
+    assert "rocprofiler_flush_buffer(buffer)" in stop and "kc_write_samples(" in stop
+    assert re.search(r"phase\s*=\s*KcPhase::closed;", stop)
     # a full buffer drops samples, never blocks the runtime
     assert "ROCPROFILER_BUFFER_POLICY_DISCARD" in code and "LOSSLESS" not in code
