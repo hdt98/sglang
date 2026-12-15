@@ -110,5 +110,12 @@ register_kernel(
         ),
     )
 )
+register_kernel(
+    KernelSpec(
+        op="speculative.resolve_draft_params_by_slot_triton",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.dspark.draft_params:resolve_draft_params_by_slot_triton",
+    )
+)
 
 __all__ = []
