@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from . import compat
 from .constants import (
     ACTIVE_JOB_ENV,
     BASELINE_FORWARD_ATTR,
@@ -28,6 +29,7 @@ from .forward import (
     _return_to,
     _stock_forward,
     _swap_forward,
+    _take_teardown,
 )
 from .graphs import _graph_ids, _recapture_engine, _resolve_recapture_roles
 from .kv_pool import _assert_kv_pools_preserved, kv_pool_snapshot
@@ -45,6 +47,38 @@ from .records import (
     _write_record,
 )
 from .stop import DEFAULT_STOP_DEADLINE_S, _stop_confirmed
+
+
+def _device_memory() -> dict:
+    """This rank's free and total device memory in bytes, as
+    ``torch.cuda.mem_get_info()`` reads it (nexus-compiler#722): recorded
+    around each recapture, so a leak across reloads shows as a trend;
+    never judged. A failed read is named, never raised."""
+    try:
+        free, total = compat.torch().cuda.mem_get_info()
+    except Exception as error:
+        return {"error": repr(error)}
+    return {"free": free, "total": total}
+
+
+def _run_teardown(teardown, record: dict) -> None:
+    """Run a candidate's ``teardown()``, which undoes what the restore's
+    walk does not reach (nexus-compiler#722), and record it; one that
+    raises is raised again, named."""
+    started = time.perf_counter()
+    error = None
+    try:
+        teardown()
+    except BaseException as caught:
+        error = caught
+    record["teardown"] = {
+        "seconds": time.perf_counter() - started,
+        "error": None if error is None else repr(error),
+    }
+    if error is not None:
+        raise RuntimeError(
+            f"teardown() raised: {type(error).__name__}: {error}"
+        ) from error
 
 
 def hot_reload(
@@ -86,7 +120,14 @@ def hot_reload(
     candidate (see :func:`_stock_forward`); ``restore`` puts the boot
     forward back. A failed recapture writes its record before it stops,
     and the stop is confirmed rather than assumed; see
-    :func:`_stop_confirmed`.
+    :func:`_stop_confirmed`. Each recapture records this rank's free
+    device memory before and after it (nexus-compiler#722).
+
+    A candidate file's ``teardown()`` runs before the restore's walk, and
+    before the undo's when a candidate whose file ran is refused
+    (nexus-compiler#722). One that raised, or one that ran in a restore
+    the rank group then failed, leaves ``teardown_left`` in the record:
+    neither forward serves as it was, which the route answers untrusted.
 
     ``pre_error`` is a failure from before this call (the RPC record, the
     wait for the launched forward). It fails the prepare stage through the
@@ -218,18 +259,25 @@ def hot_reload(
                 boot = _boot_state(model)
                 undo.append(functools.partial(_return_to, boot))
                 reference = take_reference(model, undo)
-                candidate = (
-                    forward_prepared["candidate"]
+                candidate, teardown = (
+                    (forward_prepared["candidate"], None)
                     if stock_forward
                     else _exec_forward(
                         forward_prepared, job=job, attempt=attempt, rank=rank
                     )
                 )
-                _swap_forward(model, candidate, undo, boot)
+                if teardown is not None:
+                    # Refused from here on, the file's own teardown runs
+                    # before the undo walks the boot state back.
+                    undo.append(functools.partial(_run_teardown, teardown, record))
+                _swap_forward(model, candidate, undo, boot, teardown)
                 record["forward"]["installed"] = True
                 check_layout(model, reference)
             elif forward_restore:
                 model = _forward_model(scheduler)
+                teardown = _take_teardown(model)
+                if teardown is not None:
+                    _run_teardown(teardown, record)
                 returned = _restore_forward(model, undo)
                 changed, kept = returned or (None, None)
                 record["forward"] = {
@@ -261,10 +309,19 @@ def hot_reload(
                 if left:
                     record["process_state_left"] = left
                     _note(caught, f"process state left: {left}")
+            torn = record.get("teardown")
+            if torn is not None and (torn["error"] is not None or forward_restore):
+                record["teardown_left"] = (
+                    f"teardown() raised: {torn['error']}"
+                    if torn["error"] is not None
+                    else "teardown() ran, so the candidate cannot serve again"
+                )
+                _note(caught, record["teardown_left"])
             raise
         swapped = time.perf_counter()
         graphs_before = _graph_ids(scheduler)
         role_seconds = {}
+        memory = {"before": _device_memory()}
         try:
             kv_pools_before = kv_pool_snapshot(scheduler)
             recaptured, phases = _recapture_engine(
@@ -282,6 +339,8 @@ def hot_reload(
         except BaseException as caught:
             recapture_error = caught
             graphs_after = None
+        memory["after"] = _device_memory()
+        record["device_memory"] = memory
         installed, digest = expected_forward("recapture")
         statuses = gather(
             {

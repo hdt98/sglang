@@ -354,6 +354,82 @@ def test_a_failed_recapture_stops_the_engine_and_says_so(tmp_path):
     assert "capture broke" in record["ranks_failed"]["0"]
 
 
+GIB = 1 << 30
+
+
+def _device(monkeypatch, *free_gib):
+    """torch.cuda.mem_get_info, reading ``free_gib`` in turn of 192 GiB."""
+    readings = iter(free_gib)
+    monkeypatch.setattr(
+        sys.modules["torch"].cuda,
+        "mem_get_info",
+        lambda: (int(next(readings) * GIB), 192 * GIB),
+        raising=False,
+    )
+
+
+def test_each_recapture_records_free_device_memory_around_it(tmp_path, monkeypatch):
+    """nexus-compiler#722: a swap's and a restore's rank records carry free
+    and total device memory before and after their recapture, as
+    ``torch.cuda.mem_get_info()`` reads them, so a leak across reloads
+    shows as a trend (sgl-project/sglang#53817 review measured +26 MiB a
+    recapture per rank on DSv4.1, MI350X, TP2). A restore of an engine on
+    its baseline recaptures nothing and reads nothing."""
+    _device(monkeypatch, 70, 69.5, 69.5, 69)
+    scheduler = _scheduler([])
+    forward, digest = _stage_identity_forward(tmp_path)
+
+    swapped = _reload(
+        scheduler, tmp_path, job="candidate-b1", forward=forward, forward_sha256=digest
+    )
+    restored = _reload(scheduler, tmp_path, job="restore-A0", restore=True)
+    baseline = _reload(scheduler, tmp_path, job="restore-A1", restore=True)
+
+    assert swapped["device_memory"] == {
+        "before": {"free": 70 * GIB, "total": 192 * GIB},
+        "after": {"free": int(69.5 * GIB), "total": 192 * GIB},
+    }
+    assert restored["device_memory"] == {
+        "before": {"free": int(69.5 * GIB), "total": 192 * GIB},
+        "after": {"free": 69 * GIB, "total": 192 * GIB},
+    }
+    written = json.loads((tmp_path / "restore-A0" / "a1" / "rank-0.json").read_text())
+    assert written["device_memory"] == restored["device_memory"]
+    assert baseline["baseline"] is True and "device_memory" not in baseline
+
+
+def test_a_failed_memory_read_is_named_and_the_swap_serves_on(tmp_path):
+    """nexus-compiler#722: the record is evidence, never a gate: a read that
+    fails (this fake torch has no ``mem_get_info``) is named in the record
+    and the swap reloads as before."""
+    record = _reload(_scheduler([]), tmp_path, job="null-1", stock_forward=True)
+
+    assert record["status"] == "reloaded"
+    for side in ("before", "after"):
+        assert record["device_memory"][side]["error"].startswith("AttributeError(")
+
+
+def test_a_failed_recapture_records_device_memory_before_it_stops(
+    tmp_path, monkeypatch
+):
+    _device(monkeypatch, 70, 0.5)
+    scheduler = _scheduler([])
+    runner = scheduler.tp_worker.model_runner
+    runner.recapture_decode_cuda_graph = lambda: (_ for _ in ()).throw(
+        RuntimeError("out of memory")
+    )
+
+    with pytest.raises(RuntimeError, match="recapture failed"):
+        _reload(scheduler, tmp_path, job="null-1", stock_forward=True)
+
+    record = json.loads((tmp_path / "null-1" / "a1" / "rank-0.json").read_text())
+    assert record["status"] == "recapture failed; engine stopped"
+    assert record["device_memory"] == {
+        "before": {"free": 70 * GIB, "total": 192 * GIB},
+        "after": {"free": GIB // 2, "total": 192 * GIB},
+    }
+
+
 def test_a_speculative_engine_recaptures_its_target_graphs_like_the_a2_ranks(
     tmp_path, sglang_graph_modules
 ):
@@ -1756,6 +1832,284 @@ def test_a_candidate_that_fails_after_wrapping_a_library_leaves_nothing(
         )
 
     assert library.get_2stage_cfgs is stock
+
+
+# A candidate's own teardown() (nexus-compiler#722, from
+# sgl-project/sglang#53817's review): the restore's walk starts from the
+# model, so it misses a change inside an object the model never reaches.
+
+
+class Scheduler:
+    """SGLang's scheduler class, which the served model never reaches."""
+
+    def run_batch(self):
+        return "stock"
+
+
+#: sgl-project/sglang#53817 review (comment 7418550145): "a candidate that
+#: wrapped ``Scheduler.run_batch`` at import kept counting after restore
+#: (6 → 18 calls)".
+WRAPS_RUN_BATCH = """\
+import sys
+
+library = sys.modules["nexus_test_scheduler"]
+stock_run_batch = library.Scheduler.run_batch
+
+
+def counted(self, *args, **kwargs):
+    library.calls.append(1)
+    return stock_run_batch(self, *args, **kwargs)
+
+
+library.Scheduler.run_batch = counted
+
+
+def forward(self, *args, **kwargs):
+    library.served = self
+    self.self_attn.bound = True
+    return type(self).forward(self, *args, **kwargs)
+"""
+
+
+#: It notes whether what the restore's walk takes away is still there.
+TEARDOWN = """
+
+def teardown():
+    served = library.served
+    library.seen.append(served and vars(served.self_attn).get("bound"))
+    library.Scheduler.run_batch = stock_run_batch
+"""
+
+
+RAISING_TEARDOWN = """
+
+def teardown():
+    raise ValueError("half undone")
+"""
+
+
+def _wrapping(root, monkeypatch, teardown=""):
+    """A served Layered model, the scheduler's module, and the candidate
+    that wraps its run_batch, staged with ``teardown``."""
+    library = ModuleType("nexus_test_scheduler")
+    library.Scheduler, library.calls, library.seen = Scheduler, [], []
+    library.served = None
+    monkeypatch.setitem(sys.modules, library.__name__, library)
+    monkeypatch.setattr(Scheduler, "run_batch", Scheduler.run_batch)
+    scheduler = _scheduler([])
+    scheduler.tp_worker.model_runner.model = Layered()
+    source = WRAPS_RUN_BATCH + teardown
+    relative = "candidates/wraps_run_batch.py"
+    (root / "candidates").mkdir(exist_ok=True)
+    (root / relative).write_text(source)
+    return library, scheduler, relative, hashlib.sha256(source.encode()).hexdigest()
+
+
+def _peer_fails_the_swap(value):
+    failed = "boot state was not restored" if value.get("stage") == "swap" else None
+    return [value, dict(value, rank=1, error=failed)]
+
+
+def _rank_record(root, job):
+    return json.loads((root / job / "a1" / "rank-0.json").read_text())
+
+
+def test_a_wrapper_the_walk_misses_outlives_a_restore_without_teardown(
+    tmp_path, monkeypatch
+):
+    """The gap #53817's reviewers reproduced, on this adapter: the wrapper
+    keeps counting after the restore, into every later job's window, the
+    stock nulls' included."""
+    library, scheduler, forward, digest = _wrapping(tmp_path, monkeypatch)
+    _reload(
+        scheduler, tmp_path, job="candidate-b1", forward=forward, forward_sha256=digest
+    )
+    for _ in range(6):
+        Scheduler().run_batch()
+
+    restored = _reload(scheduler, tmp_path, job="restore-A0", restore=True)
+    for _ in range(12):
+        Scheduler().run_batch()
+
+    assert restored["status"] == "reloaded" and "teardown" not in restored
+    assert len(library.calls) == 18
+
+
+def test_a_restore_runs_the_candidates_teardown_before_its_walk(tmp_path, monkeypatch):
+    """nexus-compiler#722: the restore runs the file's teardown() first, so
+    the wrapper stops counting at the restore (6, not 18); the walk then
+    returns what it reaches, as without one."""
+    library, scheduler, forward, digest = _wrapping(tmp_path, monkeypatch, TEARDOWN)
+    model = scheduler.tp_worker.model_runner.model
+    _reload(
+        scheduler, tmp_path, job="candidate-b1", forward=forward, forward_sha256=digest
+    )
+    model.forward(1, 2, 3)
+    for _ in range(6):
+        Scheduler().run_batch()
+
+    restored = _reload(scheduler, tmp_path, job="restore-A0", restore=True)
+    for _ in range(12):
+        Scheduler().run_batch()
+
+    assert len(library.calls) == 6
+    assert library.seen == [True]
+    assert "bound" not in vars(model.self_attn)
+    assert "model.self_attn.bound" in restored["forward"]["boot_state_returned"]
+    assert restored["teardown"]["error"] is None
+    assert "teardown_left" not in restored
+    assert model not in forward_module._TEARDOWNS
+
+
+def test_a_teardown_that_raises_leaves_neither_forward_serving(tmp_path, monkeypatch):
+    """nexus-compiler#722: a teardown() that raises fails the restore on its
+    rank before the walk, and the record's ``teardown_left`` has the route
+    answer untrusted: the candidate, half undone, cannot serve either."""
+    library, scheduler, forward, digest = _wrapping(
+        tmp_path, monkeypatch, RAISING_TEARDOWN
+    )
+    model = scheduler.tp_worker.model_runner.model
+    _reload(
+        scheduler, tmp_path, job="candidate-b1", forward=forward, forward_sha256=digest
+    )
+
+    with pytest.raises(RuntimeError, match="swap failed on ranks"):
+        _reload(scheduler, tmp_path, job="restore-A0", restore=True)
+
+    record = _rank_record(tmp_path, "restore-A0")
+    assert record["teardown"]["error"] == "ValueError('half undone')"
+    assert record["teardown_left"] == "teardown() raised: ValueError('half undone')"
+    assert "teardown() raised: ValueError: half undone" in record["ranks_failed"]["0"]
+    assert "forward" in vars(model)
+
+
+def test_a_restore_a_peer_fails_after_the_teardown_ran_is_left_untrusted(
+    tmp_path, monkeypatch
+):
+    """nexus-compiler#722: once a rank's teardown() ran, the rank group's
+    undo puts the candidate's forward back without what its teardown
+    undid, so it cannot serve again either."""
+    library, scheduler, forward, digest = _wrapping(tmp_path, monkeypatch, TEARDOWN)
+    _reload(
+        scheduler, tmp_path, job="candidate-b1", forward=forward, forward_sha256=digest
+    )
+    scheduler.tp_worker.model_runner.model.forward(1, 2, 3)
+
+    with pytest.raises(RuntimeError, match="swap failed on ranks"):
+        _reload(
+            scheduler,
+            tmp_path,
+            job="restore-A0",
+            restore=True,
+            gather=_peer_fails_the_swap,
+        )
+
+    record = _rank_record(tmp_path, "restore-A0")
+    assert record["teardown"]["error"] is None
+    assert record["teardown_left"] == (
+        "teardown() ran, so the candidate cannot serve again"
+    )
+    assert forward_module._forward_installed(scheduler)
+
+
+def test_a_refused_candidate_tears_down_before_the_undo(tmp_path, monkeypatch):
+    """nexus-compiler#722: a candidate whose file ran on this rank, refused
+    by its rank group, tears down before the undo walks the boot state
+    back: a 409, the previous forward serving and nothing left counting."""
+    library, scheduler, forward, digest = _wrapping(tmp_path, monkeypatch, TEARDOWN)
+    model = scheduler.tp_worker.model_runner.model
+
+    with pytest.raises(RuntimeError, match="swap failed on ranks"):
+        _reload(
+            scheduler,
+            tmp_path,
+            job="candidate-b1",
+            forward=forward,
+            forward_sha256=digest,
+            gather=_peer_fails_the_swap,
+        )
+    Scheduler().run_batch()
+
+    record = _rank_record(tmp_path, "candidate-b1")
+    assert library.calls == [] and library.seen == [None]
+    assert record["teardown"]["error"] is None and "teardown_left" not in record
+    assert not forward_module._forward_swap_active(scheduler)
+    assert model not in forward_module._TEARDOWNS
+
+
+def test_a_refused_candidate_whose_teardown_raises_is_left_untrusted(
+    tmp_path, monkeypatch
+):
+    library, scheduler, forward, digest = _wrapping(
+        tmp_path, monkeypatch, RAISING_TEARDOWN
+    )
+
+    with pytest.raises(RuntimeError, match="swap failed on ranks"):
+        _reload(
+            scheduler,
+            tmp_path,
+            job="candidate-b1",
+            forward=forward,
+            forward_sha256=digest,
+            gather=_peer_fails_the_swap,
+        )
+
+    record = _rank_record(tmp_path, "candidate-b1")
+    assert record["teardown_left"] == "teardown() raised: ValueError('half undone')"
+    assert not forward_module._forward_swap_active(scheduler)
+
+
+def test_a_teardown_that_is_not_callable_is_refused_before_it_serves(
+    tmp_path, monkeypatch
+):
+    library, scheduler, forward, digest = _wrapping(
+        tmp_path, monkeypatch, "\nteardown = True\n"
+    )
+
+    with pytest.raises(RuntimeError, match="swap failed on ranks"):
+        _reload(
+            scheduler,
+            tmp_path,
+            job="candidate-b1",
+            forward=forward,
+            forward_sha256=digest,
+        )
+
+    record = _rank_record(tmp_path, "candidate-b1")
+    assert "a forward file's teardown must be callable" in record["ranks_failed"]["0"]
+    assert "teardown" not in record
+    assert not forward_module._forward_swap_active(scheduler)
+
+
+def test_a_banked_forward_serves_from_the_boot_capture_and_never_tears_down(
+    tmp_path, monkeypatch
+):
+    """The final's boot (``BANKED_ENV``) runs the file and serves its forward
+    from the boot capture. It is never restored, so a teardown() it defines
+    never runs."""
+    library, scheduler, _, _ = _wrapping(tmp_path, monkeypatch, TEARDOWN)
+    path = tmp_path / "banked.py"
+    path.write_text(WRAPS_RUN_BATCH + TEARDOWN)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setitem(
+        sys.modules, "torch.distributed", SimpleNamespace(is_initialized=lambda: False)
+    )
+    monkeypatch.setenv(
+        constants.BANKED_ENV,
+        json.dumps(
+            {"path": str(path), "sha256": digest, "record_dir": str(tmp_path / "rec")}
+        ),
+    )
+    model = scheduler.tp_worker.model_runner.model
+
+    served = forward_module._around_init_all_cuda_graphs(
+        lambda scheduler: model.forward(1, 2, 3), scheduler
+    )
+
+    record = json.loads((tmp_path / "rec" / "rank-0.json").read_text())
+    assert served == ("stock", 1)
+    assert record == {"sha256": digest, "rank": 0, "active": True, "capture_calls": 1}
+    assert library.seen == [] and model not in forward_module._TEARDOWNS
 
 
 # Process state the boot state misses (sgl-project/sglang#53817's
