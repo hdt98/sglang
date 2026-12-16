@@ -257,6 +257,10 @@ def _mount_route(app, output_dir: Path, ranks: int, *, leaders: int = 1) -> None
                 progress_acknowledged_ns = time.monotonic_ns()
                 records, missing = collect_ranks(output_dir / job / attempt, ranks)
                 response.update(ranks=records, missing_ranks=missing)
+                # Named with or without a reply (#49 review F2).
+                torn = _teardown_left(records)
+                if torn:
+                    response["teardown_left"] = torn
                 refused = {
                     str(rank): str(reason)
                     for record in records
@@ -290,7 +294,6 @@ def _mount_route(app, output_dir: Path, ranks: int, *, leaders: int = 1) -> None
                     )
                     status_code = 200 if ok else 409
                     left = _process_state_left(records)
-                    torn = _teardown_left(records)
                     # A rank already on its baseline swapped nothing.
                     committed = [
                         record
@@ -315,8 +318,6 @@ def _mount_route(app, output_dir: Path, ranks: int, *, leaders: int = 1) -> None
                         # forward is not what serves.
                         if left:
                             response["process_state_left"] = left
-                        if torn:
-                            response["teardown_left"] = torn
                         response["untrusted"] = True
                         response["safe_to_resume"] = False
                         safe_to_resume = False

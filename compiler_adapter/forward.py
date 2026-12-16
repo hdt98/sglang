@@ -459,8 +459,7 @@ def _around_init_all_cuda_graphs(original, scheduler, *args, **kwargs):
         raise RuntimeError(
             f"banked forward {spec['path']} is {found}, not {spec['sha256']}"
         )
-    # Never restored, so its teardown never runs.
-    candidate, _ = _exec_forward(
+    candidate, teardown = _exec_forward(
         {"path": spec["path"], "origin": spec["path"], "source": source},
         job="banked",
         attempt="boot",
@@ -472,7 +471,9 @@ def _around_init_all_cuda_graphs(original, scheduler, *args, **kwargs):
         calls.append(1)
         return candidate(model, *a, **k)
 
-    _swap_forward(_forward_model(scheduler), counted, [])
+    # A restore of this boot runs the file's teardown() first, as any
+    # restore does (nexus-compiler#722, #49 review F1).
+    _swap_forward(_forward_model(scheduler), counted, [], teardown=teardown)
     result = original(scheduler, *args, **kwargs)
     active = bool(calls)
     _write_record(

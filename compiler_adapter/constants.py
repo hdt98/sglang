@@ -91,6 +91,13 @@ _DEFAULT_HTTP_APP_PATH = "sglang.srt.entrypoints.http_server:app"
 REPLY_TIMEOUT_S = 600.0
 
 
+# How long a rank may take to load a candidate, running its file's top-level
+# code, before every rank refuses it (nexus-compiler#722; the user,
+# 2026-12-16). ric1-rd's 266 rank loads took 0.07-0.14 s: kernels compile
+# at first call, in the recapture, which this does not bound.
+LOAD_DEADLINE_S = 60.0
+
+
 LAST_RPC_SCHEMA = "compiler.control_last_rpc.v2"
 
 

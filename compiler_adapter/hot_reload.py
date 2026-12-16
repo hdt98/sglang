@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
+import signal
+import threading
 import time
 from pathlib import Path
 from typing import Callable
@@ -12,6 +15,7 @@ from . import compat
 from .constants import (
     ACTIVE_JOB_ENV,
     BASELINE_FORWARD_ATTR,
+    LOAD_DEADLINE_S,
     MODULES_ENV,
     RECAPTURE_SCHEMA,
     SCHEMA_VERSION,
@@ -59,6 +63,29 @@ def _device_memory() -> dict:
     except Exception as error:
         return {"error": repr(error)}
     return {"free": free, "total": total}
+
+
+@contextlib.contextmanager
+def _deadline(seconds: float):
+    """Raise ``TimeoutError`` in this rank's main thread once ``seconds``
+    pass (``SIGALRM``; nexus-compiler#722, after sgl-project/sglang#53817's
+    ``build_timeout_s``). A signal interrupts only Python code, and only
+    on the main thread, where the scheduler runs a control request:
+    elsewhere nothing is bounded."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def expired(signum, frame):
+        raise TimeoutError(f"loading the candidate took longer than {seconds:g} s")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def _run_teardown(teardown, record: dict) -> None:
@@ -259,13 +286,21 @@ def hot_reload(
                 boot = _boot_state(model)
                 undo.append(functools.partial(_return_to, boot))
                 reference = take_reference(model, undo)
-                candidate, teardown = (
-                    (forward_prepared["candidate"], None)
-                    if stock_forward
-                    else _exec_forward(
-                        forward_prepared, job=job, attempt=attempt, rank=rank
-                    )
-                )
+                if stock_forward:
+                    candidate, teardown = forward_prepared["candidate"], None
+                else:
+                    # The file's top-level code, under the load deadline.
+                    loading = time.perf_counter()
+                    try:
+                        with _deadline(LOAD_DEADLINE_S):
+                            candidate, teardown = _exec_forward(
+                                forward_prepared, job=job, attempt=attempt, rank=rank
+                            )
+                    finally:
+                        record["load"] = {
+                            "bound_seconds": LOAD_DEADLINE_S,
+                            "seconds": time.perf_counter() - loading,
+                        }
                 if teardown is not None:
                     # Refused from here on, the file's own teardown runs
                     # before the undo walks the boot state back.
@@ -291,14 +326,15 @@ def hot_reload(
                 record["forward"]["process_state_kept"] = process_kept
         except BaseException as caught:
             error = caught
-        try:
-            agree("swap", roles, error)
-        except BaseException as caught:
+
+        def unwind(failure: BaseException) -> None:
+            """Undo this rank's swap, then name what the undo could not put
+            back: torch state, or what a candidate's teardown() left."""
             for step in reversed(undo):
                 try:
                     step()
                 except BaseException as undo_error:
-                    _note(caught, f"undo failed: {undo_error!r}")
+                    _note(failure, f"undo failed: {undo_error!r}")
             if forward_prepared is not None and reference is not None:
                 # The undo returns the boot state, not torch's flags or a
                 # parameter the candidate's file moved; name what it left.
@@ -308,7 +344,7 @@ def hot_reload(
                     left = [f"unreadable: {unreadable!r}"]
                 if left:
                     record["process_state_left"] = left
-                    _note(caught, f"process state left: {left}")
+                    _note(failure, f"process state left: {left}")
             torn = record.get("teardown")
             if torn is not None and (torn["error"] is not None or forward_restore):
                 record["teardown_left"] = (
@@ -316,68 +352,114 @@ def hot_reload(
                     if torn["error"] is not None
                     else "teardown() ran, so the candidate cannot serve again"
                 )
-                _note(caught, record["teardown_left"])
+                _note(failure, record["teardown_left"])
+
+        try:
+            agree("swap", roles, error)
+        except BaseException as caught:
+            unwind(caught)
             raise
         swapped = time.perf_counter()
-        graphs_before = _graph_ids(scheduler)
         role_seconds = {}
-        memory = {"before": _device_memory()}
-        try:
-            kv_pools_before = kv_pool_snapshot(scheduler)
-            recaptured, phases = _recapture_engine(
-                scheduler, record["topology"], roles, role_seconds=role_seconds
+        kv_pools_before = None
+
+        def recapture(into: dict, installed, digest, again: bool = False) -> dict:
+            """Recapture ``roles`` (``again``: once more, after a failed
+            recapture), check the KV pools against the first recapture's
+            and the layout against the reference, and gather the rank
+            group's reports into ``into``; returns the group's failures."""
+            nonlocal kv_pools_before
+            graphs_before = _graph_ids(scheduler)
+            try:
+                if kv_pools_before is None:
+                    kv_pools_before = kv_pool_snapshot(scheduler)
+                recaptured, phases = _recapture_engine(
+                    scheduler,
+                    record["topology"],
+                    roles,
+                    role_seconds={} if again else role_seconds,
+                    again=again,
+                )
+                kv_pools_after = kv_pool_snapshot(scheduler)
+                into["kv_pools"] = {"before": kv_pools_before, "after": kv_pools_after}
+                _assert_kv_pools_preserved(kv_pools_before, kv_pools_after)
+                if reference is not None:
+                    check_layout(_forward_model(scheduler), reference)
+                into["recaptured"] = recaptured
+                into["recapture_phases"] = phases
+                graphs_after = _graph_ids(scheduler)
+                recapture_error = None
+            except BaseException as caught:
+                # Kept as text: the error's frames hold what the failed
+                # capture built, which a recapture after it must let go.
+                recapture_error = repr(caught)
+                graphs_after = None
+            statuses = gather(
+                {
+                    "schema_version": RECAPTURE_SCHEMA,
+                    "rank": rank,
+                    "topology": record["topology"],
+                    "recapture_roles": list(roles),
+                    "recaptured": into.get("recaptured", []),
+                    "error": recapture_error,
+                    "graphs_before": graphs_before,
+                    "graphs_after": graphs_after,
+                    "forward_installed": _forward_installed(scheduler),
+                    "forward_sha256": (
+                        None
+                        if record.get("forward") is None
+                        else record["forward"].get("sha256")
+                    ),
+                }
             )
-            kv_pools_after = kv_pool_snapshot(scheduler)
-            record["kv_pools"] = {"before": kv_pools_before, "after": kv_pools_after}
-            _assert_kv_pools_preserved(kv_pools_before, kv_pools_after)
-            if reference is not None:
-                check_layout(_forward_model(scheduler), reference)
-            record["recaptured"] = recaptured
-            record["recapture_phases"] = phases
-            graphs_after = _graph_ids(scheduler)
-            recapture_error = None
-        except BaseException as caught:
-            recapture_error = caught
-            graphs_after = None
+            into["recapture_group"] = statuses
+            return _recapture_group_failures(
+                statuses,
+                record["topology"],
+                recapture_roles=roles,
+                forward_installed=installed,
+                forward_sha256=digest,
+            )
+
+        memory = record["device_memory"] = {"before": _device_memory()}
+        group_failures = recapture(record, *expected_forward("recapture"))
         memory["after"] = _device_memory()
-        record["device_memory"] = memory
-        installed, digest = expected_forward("recapture")
-        statuses = gather(
-            {
-                "schema_version": RECAPTURE_SCHEMA,
-                "rank": rank,
-                "topology": record["topology"],
-                "recapture_roles": list(roles),
-                "recaptured": record["recaptured"],
-                "error": (None if recapture_error is None else repr(recapture_error)),
-                "graphs_before": graphs_before,
-                "graphs_after": graphs_after,
-                "forward_installed": _forward_installed(scheduler),
-                "forward_sha256": (
-                    None
-                    if record.get("forward") is None
-                    else record["forward"].get("sha256")
-                ),
-            }
-        )
-        group_failures = _recapture_group_failures(
-            statuses,
-            record["topology"],
-            recapture_roles=roles,
-            forward_installed=installed,
-            forward_sha256=digest,
-        )
-        record["recapture_group"] = statuses
+        stopping = "recapture failed; engine stopped"
+        if (
+            group_failures
+            and forward_prepared is not None
+            and set(roles) <= {"target_decode", "target_verify"}
+        ):
+            # nexus-compiler#722: a load whose decode or verify recapture
+            # failed goes back to the previous forward on every rank, which
+            # is captured again, and the candidate is refused; only a
+            # rollback that fails stops the engine. A prefill recapture has
+            # no safe retry yet (sgl-project/sglang#56483), so it stops.
+            record.update(reason=repr(group_failures), ranks_failed=group_failures)
+            failure = RuntimeError(
+                f"recapture failed on the rank group: {group_failures}"
+            )
+            unwind(failure)
+            record["forward"]["installed"] = False
+            memory["failed"] = memory.pop("after")
+            rollback = record["rollback"] = {"recaptured": []}
+            rolled = time.perf_counter()
+            group_failures = recapture(rollback, False, None, again=True)
+            rollback["seconds"] = time.perf_counter() - rolled
+            memory["after"] = _device_memory()
+            if not group_failures:
+                record["status"] = "recapture failed; rolled back"
+                _note(failure, "rolled back: the previous forward serves")
+                raise failure
+            stopping = "recapture and its rollback failed; engine stopped"
         if group_failures:
             record.update(
-                status="recapture failed; engine stopped",
+                status=stopping,
                 reason=repr(group_failures),
                 ranks_failed=group_failures,
             )
             recapture_failed = True
-            failure = RuntimeError(
-                f"recapture failed on the rank group: {group_failures}"
-            )
+            failure = RuntimeError(f"{stopping}: {group_failures}")
             # Written before the stop: the stop signals the process that
             # owns this one, so a record left until ``finally`` races the
             # teardown it describes.

@@ -838,6 +838,25 @@ def test_a_teardown_left_by_any_rank_is_untrusted_and_stays_paused(engine):
     assert manager.kinds() == ["pause", "rpc"]
 
 
+def test_a_teardown_left_is_named_in_an_answer_without_a_reply(engine):
+    # #49 review F2: the collective's reply never came, so the answer is
+    # untrusted already; it still names the rank whose teardown() raised.
+    manager = engine.tokenizer_manager
+    manager.record_extra = {"teardown_left": "teardown() raised: ValueError('x')"}
+    collective_rpc = manager.collective_rpc
+
+    async def lost(request):
+        await collective_rpc(request)
+        raise RuntimeError("socket gone")
+
+    manager.collective_rpc = lost
+    answer = _post(engine.app, {"job": "r", "restore": True})
+    body = answer.json()
+    assert answer.status_code == constants.UNTRUSTED_STATUS, body
+    assert body["teardown_left"] == {"0": "teardown() raised: ValueError('x')"}
+    assert body["untrusted"] is True and body["safe_to_resume"] is False
+
+
 def test_teardown_left_is_read_by_rank():
     records = [
         {"rank": 0, "status": "swap failed"},
