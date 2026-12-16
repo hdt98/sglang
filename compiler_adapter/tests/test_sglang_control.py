@@ -20,9 +20,11 @@ calls (``setproctitle``, ``blake3``, ``jsonschema``, ``referencing``) are
 stubbed where the Python running it lacks them.
 """
 
+import datetime
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -141,6 +143,8 @@ def _rank(rank: int, directory: Path, scenario: str) -> dict:
         init_method=(directory / "gloo-init").as_uri(),
         rank=rank,
         world_size=2,
+        # A peer that died fails this rank's next gather within a minute.
+        timeout=datetime.timedelta(seconds=60),
     )
     group = SimpleNamespace(
         world_size=2, cpu_group=dist.group.WORLD, first_rank=0, rank_in_group=rank
@@ -269,15 +273,21 @@ def _two_ranks(tmp_path: Path, scenario: str) -> list[dict]:
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(ROOT), str(PYTHON)]))
     ranks = [
         subprocess.Popen(
-            [sys.executable, __file__, str(rank), str(tmp_path), scenario],
+            [sys.executable, __file__, "engine", str(rank), str(tmp_path), scenario],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            start_new_session=True,
         )
         for rank in (0, 1)
     ]
-    outputs = [rank.communicate(timeout=300) for rank in ranks]
+    try:
+        outputs = [rank.communicate(timeout=300) for rank in ranks]
+    finally:
+        for rank in ranks:
+            if rank.poll() is None:
+                os.killpg(rank.pid, signal.SIGKILL)
     for rank, (out, err) in zip(ranks, outputs):
         assert rank.returncode == 0, err[-4000:]
     return [json.loads(out.strip().splitlines()[-1]) for out, _ in outputs]
@@ -306,4 +316,10 @@ def test_a_refused_swap_leaves_every_rank_on_its_forward(tmp_path):
 
 
 if __name__ == "__main__":
-    print(json.dumps(_rank(int(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])))
+    if sys.argv[1] == "engine":
+        # Each rank runs under a parent of its own, as a scheduler does under
+        # its engine: the adapter stops an engine by signalling its rank's
+        # parent, which must never be the test runner.
+        rank = subprocess.run([sys.executable, __file__, "rank", *sys.argv[2:]])
+        sys.exit(rank.returncode)
+    print(json.dumps(_rank(int(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])))
