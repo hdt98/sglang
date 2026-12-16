@@ -290,21 +290,30 @@ def hot_reload(
                     candidate, teardown = forward_prepared["candidate"], None
                 else:
                     # The file's top-level code, under the load deadline.
-                    loading = time.perf_counter()
+                    loading, namespace = time.perf_counter(), {}
                     try:
                         with _deadline(LOAD_DEADLINE_S):
                             candidate, teardown = _exec_forward(
-                                forward_prepared, job=job, attempt=attempt, rank=rank
+                                forward_prepared,
+                                job=job,
+                                attempt=attempt,
+                                rank=rank,
+                                namespace=namespace,
                             )
                     finally:
                         record["load"] = {
                             "bound_seconds": LOAD_DEADLINE_S,
                             "seconds": time.perf_counter() - loading,
                         }
-                if teardown is not None:
-                    # Refused from here on, the file's own teardown runs
-                    # before the undo walks the boot state back.
-                    undo.append(functools.partial(_run_teardown, teardown, record))
+                        # Refused from here on, even by its own code past
+                        # the teardown() it defined (#49 review round 2),
+                        # the file's teardown runs before the undo walks
+                        # the boot state back.
+                        defined = namespace.get("teardown")
+                        if callable(defined):
+                            undo.append(
+                                functools.partial(_run_teardown, defined, record)
+                            )
                 _swap_forward(model, candidate, undo, boot, teardown)
                 record["forward"]["installed"] = True
                 check_layout(model, reference)

@@ -2365,6 +2365,69 @@ def test_a_teardown_that_is_not_callable_is_refused_before_it_serves(
     assert not forward_module._forward_swap_active(scheduler)
 
 
+#: #49 review round 2: ways a file's own code refuses it, here after it
+#: wrapped run_batch and defined its teardown().
+OWN_CODE_FAILS = {
+    "past its deadline": "\nimport time\n\ntime.sleep(30)\n",
+    "raises": '\nraise ValueError("built half")\n',
+    "defines no forward": "\nforward = None\n",
+}
+
+
+@pytest.mark.parametrize("fails", list(OWN_CODE_FAILS))
+def test_a_candidate_its_own_code_refuses_still_tears_down(
+    tmp_path, monkeypatch, fails
+):
+    """#49 review round 2: a file refused by its own code after it defined
+    teardown() is a refused candidate whose file ran: its teardown runs
+    before the undo, the previous forward serves and nothing is left
+    counting."""
+    monkeypatch.setattr(hot_reload_module, "LOAD_DEADLINE_S", 0.2)
+    library, scheduler, forward, digest = _wrapping(
+        tmp_path, monkeypatch, TEARDOWN + OWN_CODE_FAILS[fails]
+    )
+
+    with pytest.raises(RuntimeError, match="swap failed on ranks"):
+        _reload(
+            scheduler,
+            tmp_path,
+            job="candidate-b1",
+            forward=forward,
+            forward_sha256=digest,
+        )
+    Scheduler().run_batch()
+
+    record = _rank_record(tmp_path, "candidate-b1")
+    assert library.calls == [] and library.seen == [None]
+    assert record["teardown"]["error"] is None and "teardown_left" not in record
+    assert not forward_module._forward_swap_active(scheduler)
+
+
+def test_a_file_whose_code_fails_before_its_teardown_leaves_its_wrapper(
+    tmp_path, monkeypatch
+):
+    """The adapter runs only a teardown() the file defined: a file whose
+    own code raised before defining one leaves its wrapper, as a file
+    without one does."""
+    library, scheduler, forward, digest = _wrapping(
+        tmp_path, monkeypatch, OWN_CODE_FAILS["raises"] + TEARDOWN
+    )
+
+    with pytest.raises(RuntimeError, match="swap failed on ranks"):
+        _reload(
+            scheduler,
+            tmp_path,
+            job="candidate-b1",
+            forward=forward,
+            forward_sha256=digest,
+        )
+    Scheduler().run_batch()
+
+    record = _rank_record(tmp_path, "candidate-b1")
+    assert library.calls == [1] and library.seen == []
+    assert "teardown" not in record and "teardown_left" not in record
+
+
 def test_a_banked_forward_serves_from_the_boot_capture_and_its_restore_tears_down(
     tmp_path, monkeypatch
 ):

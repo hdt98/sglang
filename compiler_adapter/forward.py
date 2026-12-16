@@ -146,17 +146,24 @@ def _prepare_forward(
     }
 
 
-def _exec_forward(prepared: dict, *, job: str, attempt: str, rank: int):
+def _exec_forward(
+    prepared: dict, *, job: str, attempt: str, rank: int, namespace: dict | None = None
+):
     """Execute one candidate in the fresh namespace of this rank; returns
     its ``forward`` and its optional ``teardown`` (None when it defines
     none), which undoes what the restore's walk does not reach
-    (nexus-compiler#722)."""
-    namespace = {
-        "__name__": f"_compiler_forward_{job}_{attempt}_{rank}",
-        "__file__": prepared["path"],
-        "__package__": None,
-        "__cached__": None,
-    }
+    (nexus-compiler#722). ``namespace``, an empty dict when given, is the
+    one the file runs in, so a caller still reads what a file that failed
+    after it ran had defined (#49 review round 2)."""
+    namespace = {} if namespace is None else namespace
+    namespace.update(
+        {
+            "__name__": f"_compiler_forward_{job}_{attempt}_{rank}",
+            "__file__": prepared["path"],
+            "__package__": None,
+            "__cached__": None,
+        }
+    )
     try:
         exec(
             compile(
