@@ -146,14 +146,24 @@ def _prepare_forward(
     }
 
 
-def _exec_forward(prepared: dict, *, job: str, attempt: str, rank: int):
-    """Execute one candidate in the fresh namespace of this rank."""
-    namespace = {
-        "__name__": f"_compiler_forward_{job}_{attempt}_{rank}",
-        "__file__": prepared["path"],
-        "__package__": None,
-        "__cached__": None,
-    }
+def _exec_forward(
+    prepared: dict, *, job: str, attempt: str, rank: int, namespace: dict | None = None
+):
+    """Execute one candidate in the fresh namespace of this rank; returns
+    its ``forward`` and its optional ``teardown`` (None when it defines
+    none), which undoes what the restore's walk does not reach
+    (nexus-compiler#722). ``namespace``, an empty dict when given, is the
+    one the file runs in, so a caller still reads what a file that failed
+    after it ran had defined (#49 review round 2)."""
+    namespace = {} if namespace is None else namespace
+    namespace.update(
+        {
+            "__name__": f"_compiler_forward_{job}_{attempt}_{rank}",
+            "__file__": prepared["path"],
+            "__package__": None,
+            "__cached__": None,
+        }
+    )
     try:
         exec(
             compile(
@@ -171,10 +181,17 @@ def _exec_forward(prepared: dict, *, job: str, attempt: str, rank: int):
     candidate = namespace.get("forward")
     if not isinstance(candidate, types.FunctionType):
         raise RuntimeError("forward file must define a forward function")
-    return candidate
+    teardown = namespace.get("teardown")
+    if teardown is not None and not callable(teardown):
+        raise RuntimeError("a forward file's teardown must be callable")
+    return candidate, teardown
 
 
 _BOOT_STATES: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+# Each served candidate's teardown(), until its restore runs it.
+_TEARDOWNS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 def _entries(kind: str, target) -> dict:
@@ -390,11 +407,14 @@ def _swap_forward(
     candidate,
     undo: list,
     boot: list | None = None,
+    teardown=None,
 ) -> None:
     """Install ``candidate`` and remember the baseline's instance value.
 
     ``boot`` is the :func:`_boot_state` taken before the candidate's file
-    ran; :func:`_restore_forward` returns the engine to it.
+    ran; :func:`_restore_forward` returns the engine to it. ``teardown``
+    is the file's own (:func:`_exec_forward`), kept for its restore
+    (:func:`_take_teardown`).
     """
     if BASELINE_FORWARD_ATTR in vars(model):
         raise Refused("a forward candidate is already installed; restore it first")
@@ -409,9 +429,12 @@ def _swap_forward(
         raise
     if boot is not None:
         _BOOT_STATES[model] = boot
+    if teardown is not None:
+        _TEARDOWNS[model] = teardown
 
     def restore():
         _BOOT_STATES.pop(model, None)
+        _TEARDOWNS.pop(model, None)
         if isinstance(baseline, _ClassDefinedForwardBaseline):
             vars(model).pop("forward", None)
             restored = "forward" not in vars(model)
@@ -443,7 +466,7 @@ def _around_init_all_cuda_graphs(original, scheduler, *args, **kwargs):
         raise RuntimeError(
             f"banked forward {spec['path']} is {found}, not {spec['sha256']}"
         )
-    candidate = _exec_forward(
+    candidate, teardown = _exec_forward(
         {"path": spec["path"], "origin": spec["path"], "source": source},
         job="banked",
         attempt="boot",
@@ -455,7 +478,9 @@ def _around_init_all_cuda_graphs(original, scheduler, *args, **kwargs):
         calls.append(1)
         return candidate(model, *a, **k)
 
-    _swap_forward(_forward_model(scheduler), counted, [])
+    # A restore of this boot runs the file's teardown() first, as any
+    # restore does (nexus-compiler#722, #49 review F1).
+    _swap_forward(_forward_model(scheduler), counted, [], teardown=teardown)
     result = original(scheduler, *args, **kwargs)
     active = bool(calls)
     _write_record(
@@ -505,6 +530,12 @@ def _restore_forward(model, undo: list) -> tuple[list[str], list[str]] | None:
     if left:
         raise RuntimeError(f"boot state was not restored: {left}")
     return changed, kept
+
+
+def _take_teardown(model):
+    """The served candidate's teardown, taken for its restore to run: it
+    runs once, so a restore that fails after it does not keep it."""
+    return _TEARDOWNS.pop(model, None)
 
 
 def _forward_swap_active(scheduler) -> bool:

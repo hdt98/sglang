@@ -9,10 +9,12 @@ stay there against nexus-compiler's in-repo copy.
 """
 
 import asyncio
+import itertools
 import json
 import os
 import sys
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -22,6 +24,7 @@ from compiler_adapter import (
     constants,
     forward,
     plugin,
+    progress,
     request,
     routes,
     step_plugin,
@@ -755,8 +758,118 @@ def test_a_refusal_before_the_swap_is_409_and_safe_to_resume(engine, monkeypatch
     answer = _post(engine.app, {"job": "j", "stock_forward": True})
     assert answer.status_code == 409
     assert answer.json()["safe_to_resume"] is True
+    assert answer.json()["refused_at"] == "quiesce"
     assert "untrusted" not in answer.json()
     assert engine.tokenizer_manager.kinds() == ["pause", "continue"]
+
+
+def test_sglang_45_turn_24_s_restore_is_refused_at_the_quiesce_check(
+    engine, monkeypatch, tmp_path
+):
+    """sonle5/sglang#45 turn 24's restore, on two ranks that never reported
+    SGLang's pause, answers its recorded error. The refusal reached no
+    rank, so generation resumes and the answer names its check:
+    nexus-compiler#722 drains and asks again for a restore refused there."""
+    from fastapi import FastAPI
+
+    manager = engine.tokenizer_manager
+    manager.ranks = 2
+    manager._progress()
+
+    async def unheard(request):
+        manager.calls.append(("pause", request))
+
+    manager.pause_generation = unheard
+    # The real check, its 20 s deadline passed on a clock that moves 5 s a read.
+    clock = itertools.count(0, 5)
+    monkeypatch.setattr(
+        progress,
+        "time",
+        types.SimpleNamespace(
+            monotonic=lambda: next(clock), monotonic_ns=time.monotonic_ns
+        ),
+    )
+    monkeypatch.setattr(routes, "verify_quiesced", progress.verify_quiesced)
+    app = FastAPI()
+    _mount(app, tmp_path, 2)
+
+    answer = _post(app, {"job": "job-699ab0cc-restore", "restore": True})
+
+    body = answer.json()
+    assert answer.status_code == 409, body
+    assert body["error"] == (
+        "rank 0 did not report SGLang's pause within 20 s (ranks [0, 1] unpaused)"
+    )
+    assert body["refused_at"] == "quiesce"
+    assert body["safe_to_resume"] is True and body["resumed"] is True
+    assert "untrusted" not in body
+    assert manager.kinds() == ["pause", "continue"]
+
+
+def test_a_refusal_at_the_prepare_ack_names_no_quiesce_check(engine, monkeypatch):
+    def unprepared(*args):
+        raise routes.ControlRefusal("rank 0 did not acknowledge prepare")
+
+    monkeypatch.setattr(routes, "await_prepared", unprepared)
+    answer = _post(engine.app, {"job": "j", "restore": True})
+    assert answer.status_code == 409
+    assert "refused_at" not in answer.json()
+
+
+def test_a_teardown_left_by_any_rank_is_untrusted_and_stays_paused(engine):
+    # nexus-compiler#722: a candidate's teardown() that raised, or that ran
+    # in a restore its rank group failed, leaves neither forward serving.
+    manager = engine.tokenizer_manager
+    manager.reply = types.SimpleNamespace(success=False, message="swap failed")
+    manager.status = "swap failed"
+    manager.record_extra = {
+        "ranks_failed": {
+            "0": "RuntimeError('teardown() raised: ValueError: half undone')"
+        },
+        "teardown_left": "teardown() raised: ValueError('half undone')",
+    }
+    answer = _post(engine.app, {"job": "r", "restore": True})
+    body = answer.json()
+    assert answer.status_code == constants.UNTRUSTED_STATUS, body
+    assert body["teardown_left"] == {
+        "0": "teardown() raised: ValueError('half undone')"
+    }
+    assert body["safe_to_resume"] is False and body["untrusted"] is True
+    assert manager.kinds() == ["pause", "rpc"]
+
+
+def test_a_teardown_left_is_named_in_an_answer_without_a_reply(engine):
+    # #49 review F2: the collective's reply never came, so the answer is
+    # untrusted already; it still names the rank whose teardown() raised.
+    manager = engine.tokenizer_manager
+    manager.record_extra = {"teardown_left": "teardown() raised: ValueError('x')"}
+    collective_rpc = manager.collective_rpc
+
+    async def lost(request):
+        await collective_rpc(request)
+        raise RuntimeError("socket gone")
+
+    manager.collective_rpc = lost
+    answer = _post(engine.app, {"job": "r", "restore": True})
+    body = answer.json()
+    assert answer.status_code == constants.UNTRUSTED_STATUS, body
+    assert body["teardown_left"] == {"0": "teardown() raised: ValueError('x')"}
+    assert body["untrusted"] is True and body["safe_to_resume"] is False
+
+
+def test_teardown_left_is_read_by_rank():
+    records = [
+        {"rank": 0, "status": "swap failed"},
+        {
+            "rank": 1,
+            "status": "swap failed",
+            "teardown_left": "teardown() ran, so the candidate cannot serve again",
+        },
+    ]
+    assert routes._teardown_left(records) == {
+        "1": "teardown() ran, so the candidate cannot serve again"
+    }
+    assert routes._teardown_left(records[:1]) == {}
 
 
 def test_the_sleeping_polls_run_off_the_event_loop(engine, monkeypatch):

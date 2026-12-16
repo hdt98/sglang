@@ -334,6 +334,7 @@ def _recapture_target(
     model_runner,
     roles: set[str],
     pool_owners=(),
+    again: bool = False,
 ) -> list[str]:
     recaptured = []
     eager = model_runner.eager_runner
@@ -347,7 +348,13 @@ def _recapture_target(
         _release_prefill_graph(
             model_runner, collect=not decode_roles, pool_owners=owners
         )
-    if decode_roles and model_runner.decode_cuda_graph_runner not in (None, eager):
+    if decode_roles and (
+        again or model_runner.decode_cuda_graph_runner not in (None, eager)
+    ):
+        if model_runner.decode_cuda_graph_runner is None:
+            # ``again``, after a capture that failed once it had dropped the
+            # old owner: collect what it left before capturing once more.
+            _collect_replaced_eager_runner(pool_owners=owners)
         _prepare_runner_graph_recapture(model_runner, pool_owners=owners)
         model_runner.recapture_decode_cuda_graph()
         recaptured.extend(
@@ -364,10 +371,13 @@ def _recapture_engine(
     topology: dict,
     recapture_roles: tuple[str, ...] | None = None,
     role_seconds: dict | None = None,
+    again: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Recapture the declared roles and return role and physical phases.
 
     ``role_seconds`` receives each role group's own recapture cost.
+    ``again`` recaptures decode graphs a failed recapture of the same roles
+    dropped, the rollback of nexus-compiler#722.
     """
     if recapture_roles is None:
         recapture_roles = _resolve_recapture_roles(scheduler, None)
@@ -395,6 +405,7 @@ def _recapture_engine(
                 runner,
                 roles,
                 pool_owners=_scheduler_pool_owners(scheduler, roles),
+                again=again,
             )
         )
     target_seconds = time.perf_counter() - target_started

@@ -49,6 +49,16 @@ def _process_state_left(records: list[dict]) -> dict:
     }
 
 
+def _teardown_left(records: list[dict]) -> dict:
+    """By rank, why a candidate's ``teardown()`` left neither forward
+    serving as it was (nexus-compiler#722)."""
+    return {
+        str(record.get("rank")): record["teardown_left"]
+        for record in records
+        if record.get("teardown_left")
+    }
+
+
 def _held_path(output_dir: Path) -> Path:
     """Written when an attempt leaves SGLang's pause on; removed on continue."""
     return output_dir / "control" / "held-paused.json"
@@ -190,9 +200,15 @@ def _mount_route(app, output_dir: Path, ranks: int, *, leaders: int = 1) -> None
                 # beside the swap, which is what wedged r22. Both polls
                 # sleep, so they run off the event loop that also serves
                 # this worker's generation traffic.
-                response["quiesced"] = await asyncio.to_thread(
-                    verify_quiesced, output_dir, range(ranks)
-                )
+                try:
+                    response["quiesced"] = await asyncio.to_thread(
+                        verify_quiesced, output_dir, range(ranks)
+                    )
+                except ControlRefusal:
+                    # No rank has received anything, so a client may ask
+                    # again (nexus-compiler#722 retries a restore).
+                    response["refused_at"] = "quiesce"
+                    raise
                 # Phase one of the swap. The commit below is a real
                 # collective -- it rebuilds graphs on every rank -- so no
                 # rank may receive it until every rank has said it is
@@ -241,6 +257,10 @@ def _mount_route(app, output_dir: Path, ranks: int, *, leaders: int = 1) -> None
                 progress_acknowledged_ns = time.monotonic_ns()
                 records, missing = collect_ranks(output_dir / job / attempt, ranks)
                 response.update(ranks=records, missing_ranks=missing)
+                # Named with or without a reply (#49 review F2).
+                torn = _teardown_left(records)
+                if torn:
+                    response["teardown_left"] = torn
                 refused = {
                     str(rank): str(reason)
                     for record in records
@@ -290,11 +310,12 @@ def _mount_route(app, output_dir: Path, ranks: int, *, leaders: int = 1) -> None
                         response["mixed_forward"] = sorted(
                             str(record.get("rank")) for record in committed
                         )
-                    if left or mixed:
+                    if left or mixed or torn:
                         # The undo could not return torch's flags or the
-                        # parameters the candidate's file moved, or some
-                        # ranks kept the candidate: the previous forward is
-                        # not what serves.
+                        # parameters the candidate's file moved, some
+                        # ranks kept the candidate, or its teardown()
+                        # raised or ran in a failed restore: the previous
+                        # forward is not what serves.
                         if left:
                             response["process_state_left"] = left
                         response["untrusted"] = True
