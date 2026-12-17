@@ -78,6 +78,7 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     GraphSlot,
     PaddingPolicy,
     build_decode_registry,
+    same_tensor_view,
 )
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
@@ -314,6 +315,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     num_prefilled_input_skips = 0
     # SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW, read in __init__.
     _skip_glued_replay_view = False
+    # input_ids kept out of the shared pool: the DSpark draft graph may write the verify
+    # ids straight into it (the early verify metadata runner only).
+    private_input_ids = False
     # Set in __init__ under a MAX_LEN DP gather (see _set_dp_real_rows).
     dp_real_rows: Optional[torch.Tensor] = None
 
@@ -604,9 +608,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
         # The early verify metadata writes these slots beside the draft graph, which
         # must not share their storage through the process-wide pool.
-        self.buffers.share_buffers(
-            exclude=STAGED_SLOTS if self._wants_early_verify_metadata() else ()
+        private_slots = frozenset(
+            STAGED_SLOTS if self._wants_early_verify_metadata() else ()
         )
+        if (
+            envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.get()
+            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and not self.model_runner.is_draft_worker
+            and self.model_runner.spec_algorithm.is_dspark()
+            and not self.ragged_verify_mode
+            and self._keeps_verify_input_ids_private(private_slots)
+        ):
+            private_slots = private_slots | {"input_ids"}
+        self.private_input_ids = "input_ids" in private_slots
+        self.buffers.share_buffers(exclude=private_slots)
         # FB-shared slot registry adopting DecodeInputBuffers storage (same
         # physical tensors, stable data_ptr for capture vs replay). Provides
         # the unified fill_from / slot access surface for capture/replay.
@@ -2114,6 +2129,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return False
         return early.take(key=key, forward_batch=forward_batch)
 
+    def _keeps_verify_input_ids_private(self, private_slots: frozenset) -> bool:
+        """Whether the target runner supports writing verify IDs in place."""
+        # Keep existing DSpark plugins working until they override this hook.
+        return {"positions", "out_cache_loc", "seq_lens", "req_pool_indices"} <= (
+            private_slots
+        )
+
     def _copy_replay_inputs(self, forward_batch: ForwardBatch) -> None:
         prefilled = self._prefilled_inputs
         self._prefilled_inputs = None
@@ -2124,20 +2146,22 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return
         # The plan-time load (or the early stage it took) filled these from the very
         # same tensors.
+        input_ids_dst = self.buffers.input_ids[: self.raw_num_token]
+        input_ids_in_place = same_tensor_view(input_ids_dst, forward_batch.input_ids)
         if (
             prefilled is None
             and self._batched_small_copy
+            and not input_ids_in_place
             and try_small_copy(
-                [
-                    self.buffers.input_ids[: self.raw_num_token],
-                    self.buffers.positions[: self.raw_num_token],
-                ],
+                [input_ids_dst, self.buffers.positions[: self.raw_num_token]],
                 [forward_batch.input_ids, forward_batch.positions],
             )
         ):
             return
-        if prefilled is None or forward_batch.input_ids is not prefilled[0]:
-            self.buffers.input_ids[: self.raw_num_token].copy_(forward_batch.input_ids)
+        if (
+            prefilled is None or forward_batch.input_ids is not prefilled[0]
+        ) and not input_ids_in_place:
+            input_ids_dst.copy_(forward_batch.input_ids)
         if prefilled is None or forward_batch.positions is not prefilled[1]:
             self.buffers.positions[: self.raw_num_token].copy_(forward_batch.positions)
         if prefilled is not None:
