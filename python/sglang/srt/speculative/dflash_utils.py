@@ -15,6 +15,7 @@ from sglang.kernels.ops.speculative.verify_sampling import (
     tree_speculative_sampling_target_only,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.sampler import top_p_normalize_probs_torch
 from sglang.srt.layers.sampling_renorm import (
@@ -24,7 +25,10 @@ from sglang.srt.layers.sampling_renorm import (
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import (
+    get_parallel,
+    get_spec,
+)
 from sglang.srt.sampling.penalties import uses_penalty
 from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
 from sglang.srt.utils import is_cuda, is_npu
@@ -1294,3 +1298,17 @@ def validate_dflash_request(
         )
 
     return None
+
+
+def dspark_split_accept_group():
+    """The DP-TP group that dense top-p accept sampling splits its requests over, or None."""
+    if not envs.SGLANG_OPT_DSPARK_SPLIT_ACCEPT_SAMPLING.get():
+        return None
+    if get_parallel().pp_size != 1:
+        return None
+    group = get_dp_tp_group()
+    return group if group.world_size > 1 else None
+
+
+def is_dmtp_draft_config(draft_hf_config: Any) -> bool:
+    return bool(_get_dflash_config(draft_hf_config).get("mtp_t1_residual", False))
