@@ -129,3 +129,9 @@ ENV GPU_MAX_HW_QUEUES=5 \
     SGLANG_USE_ROCM700A=0 \
     TORCH_BLAS_PREFER_HIPBLASLT=1 \
     TRITON_HIP_USE_ASYNC_COPY=0
+# Select the interleaved V4.1 cache format and its OPUS sparse-attention path,
+# as used by the newer published MI355X recipe's large traffic profile.
+ENV SGLANG_DSV4_COMPRESSED_KV_LAYOUT=fp8 \
+    SGLANG_DSV4_KV_LAYOUT=v41_new \
+    SGLANG_HIP_DSV41_Q_ROPE_QUANT=1 \
+    SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL=0
