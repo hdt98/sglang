@@ -135,3 +135,12 @@ ENV SGLANG_DSV4_COMPRESSED_KV_LAYOUT=fp8 \
     SGLANG_DSV4_KV_LAYOUT=v41_new \
     SGLANG_HIP_DSV41_Q_ROPE_QUANT=1 \
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL=0
+# Enable the newer published MI355X DP-MoE communication paths: run the
+# replicated shared expert on local rows, pin FP8 activation dispatch, and
+# gather routed rows as packed MXFP8 for MAX_LEN decode and SUM_LEN prefill.
+ENV SGLANG_DP_SHARED_EXPERT_LOCAL=1 \
+    AITER_BF16_FP8_MOE_BOUND=0 \
+    SGLANG_HIP_DP_FUSED_PAD_GATHER=1 \
+    SGLANG_HIP_DP_MASK_PAD_TOPK=1 \
+    SGLANG_HIP_DP_ROUTED_MXFP8_GATHER=1 \
+    SGLANG_HIP_DP_ROUTED_MXFP8_GATHER_PREFILL=1
