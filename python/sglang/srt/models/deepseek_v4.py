@@ -1018,6 +1018,9 @@ class MqaAttentionBase(nn.Module):
     wo_a_fp8: bool = False
     wo_a_fp8_block128: bool = False
     use_mega_attention: bool = False
+    # ROCm q_norm state, read by _normalize_q_lora through _hip.q_norm_for_wq_b.
+    # __init__ resolves it from the quant config on HIP.
+    fused_rmsnorm_fake_quant: bool = False
 
     def __init__(
         self,
@@ -1226,6 +1229,14 @@ class MqaAttentionBase(nn.Module):
         self.register_buffer("freqs_cis", freqs_cis, persistent=False)
         self.freqs_cis: torch.Tensor
 
+        # _normalize_q_lora is this base's and on HIP reads the state init_mqa_layer
+        # resolves, so every subclass needs it, DSparkAttention included. It runs last
+        # because init_mqa_layer derives wo_a_fp8_block128 from self.wo_a_fp8 and
+        # self.wo_a.weight: called before those exist it would silently read the class
+        # default False and drop the fused WO-A output of unified-KV decode on gfx950.
+        if _is_hip:
+            _hip.init_mqa_layer(self, quant_config)
+
     @functools.cached_property
     def use_flashinfer_mxfp8_wo_b(self) -> bool:
         """Whether wo_b consumes FlashInfer-swizzled MXFP8, so wo_a can fuse the
@@ -1237,6 +1248,45 @@ class MqaAttentionBase(nn.Module):
             getattr(quant_method, "use_mxfp8", False)
             or getattr(self.wo_b, "block_fp8_mxfp8_ready", False)
         )
+
+    def _normalize_q_lora(
+        self, q: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor | Mxfp8SwizzledInput]:
+        # The indexer needs the BF16 normalized row; wq_b needs the quantized one.
+        if _is_hip:
+            return _hip.q_norm_for_wq_b(self, q)
+        method = self.wq_b.quant_method
+        if (
+            _is_cuda
+            and self.is_dsv41
+            and get_platform().is_blackwell
+            and q.dtype == self.q_norm.weight.dtype == torch.bfloat16
+            and q.ndim == 2
+            and q.shape[0] > 0
+            and q.shape[1] == 1280
+            and q.stride(1) == 1
+            and getattr(method, "mxfp8_dense_backend", None)
+            == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
+            and (
+                getattr(method, "use_mxfp8", False)
+                or getattr(self.wq_b, "block_fp8_mxfp8_ready", False)
+            )
+        ):
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+            from sglang.srt.runtime_context import get_exec
+
+            if not (
+                is_batch_invariant_mode_enabled()
+                or get_exec().deterministic.enable_deterministic_inference
+            ):
+                from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
+
+                y, quant, scale = rmsnorm_mxfp8(
+                    q, self.q_norm.weight, self.q_norm.variance_epsilon
+                )
+                return y, Mxfp8SwizzledInput(quant, scale)
+        q = self.q_norm(q)
+        return q, q
 
     def _kernel_num_heads(self, num_tokens: int) -> int:
         if self.attn_tp_size == 1:
@@ -1584,8 +1634,6 @@ class MQALayer(MqaAttentionBase):
             and self.qk_rope_head_dim == 64
             and self.head_dim == 512
         )
-        if _is_hip:
-            _hip.init_mqa_layer(self, quant_config)
 
         # KV cache write is always fused into the K kernel
         # (`_compute_kv_to_cache`), so the legacy "overlap store cache" flag
@@ -1788,45 +1836,6 @@ class MQALayer(MqaAttentionBase):
         ok = all(_takes_swizzled(linear) for linear in linears)
         self._accepts_mxfp8_swizzled_input = ok
         return ok
-
-    def _normalize_q_lora(
-        self, q: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor | Mxfp8SwizzledInput]:
-        # The indexer needs the BF16 normalized row; wq_b needs the quantized one.
-        if _is_hip:
-            return _hip.q_norm_for_wq_b(self, q)
-        method = self.wq_b.quant_method
-        if (
-            _is_cuda
-            and self.is_dsv41
-            and get_platform().is_blackwell
-            and q.dtype == self.q_norm.weight.dtype == torch.bfloat16
-            and q.ndim == 2
-            and q.shape[0] > 0
-            and q.shape[1] == 1280
-            and q.stride(1) == 1
-            and getattr(method, "mxfp8_dense_backend", None)
-            == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
-            and (
-                getattr(method, "use_mxfp8", False)
-                or getattr(self.wq_b, "block_fp8_mxfp8_ready", False)
-            )
-        ):
-            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-            from sglang.srt.runtime_context import get_exec
-
-            if not (
-                is_batch_invariant_mode_enabled()
-                or get_exec().deterministic.enable_deterministic_inference
-            ):
-                from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
-
-                y, quant, scale = rmsnorm_mxfp8(
-                    q, self.q_norm.weight, self.q_norm.variance_epsilon
-                )
-                return y, Mxfp8SwizzledInput(quant, scale)
-        q = self.q_norm(q)
-        return q, q
 
     def _compute_q_a(
         self,
