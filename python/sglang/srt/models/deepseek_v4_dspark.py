@@ -387,6 +387,10 @@ class DSparkAttention(MqaAttentionBase):
     def accepts_mxfp8_swizzled_input():
         return False
 
+    @staticmethod
+    def accepts_deepgemm_mxfp8_input():
+        return False
+
 
 def _resolve_dspark_pool() -> DeepSeekV4TokenToKVPool:
     pool = get_token_to_kv_pool()
