@@ -144,3 +144,6 @@ ENV SGLANG_DP_SHARED_EXPERT_LOCAL=1 \
     SGLANG_HIP_DP_MASK_PAD_TOPK=1 \
     SGLANG_HIP_DP_ROUTED_MXFP8_GATHER=1 \
     SGLANG_HIP_DP_ROUTED_MXFP8_GATHER_PREFILL=1
+# Quantize the remaining variable-length DP-MoE gather payloads to FP8, as the
+# newer published MI355X recipe does for its high-throughput profile.
+ENV SGLANG_ENABLE_DP_GATHER_FP8=1
